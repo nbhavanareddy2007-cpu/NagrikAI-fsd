@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+import uuid
+from datetime import datetime, timezone
+from typing import Dict
+
+from fastapi import APIRouter, Depends, HTTPException, status
+
+from app.database import db
+from app.models.domain import REMINDER_OFFSETS
+from app.schemas.reminder import CreateReminderRequest, UpdateReminderRequest
+from app.services.reminder_service import process_due_reminders
+from app.services.security import get_current_user
+from app.utils.date_parser import (
+    compute_remind_at_iso,
+    is_validated_actionable_deadline,
+    parse_document_date,
+    resolve_deadline_iso_date,
+)
+
+router = APIRouter(prefix="/api/reminders", tags=["Reminders"])
+
+
+@router.post("", status_code=status.HTTP_201_CREATED)
+async def create_reminder(
+    payload: CreateReminderRequest,
+    current_user: Dict[str, str] = Depends(get_current_user),
+):
+    if not payload.title or len(payload.title.strip()) < 2:
+        raise HTTPException(status_code=400, detail="Reminder title is required.")
+    if not payload.deadline_date:
+        raise HTTPException(status_code=400, detail="Deadline date is required.")
+    if parse_document_date(payload.deadline_date) != payload.deadline_date:
+        raise HTTPException(status_code=400, detail="Enter a valid reminder date.")
+
+    source_date_index = None
+    if payload.analysis_id:
+        analysis = db.analyses.find_by_id_for_user(
+            payload.analysis_id, current_user["id"]
+        )
+        if not analysis:
+            raise HTTPException(status_code=404, detail="Analysis record not found.")
+        dates = analysis.get("important_dates") or []
+        if payload.date_index is None or not 0 <= payload.date_index < len(dates):
+            raise HTTPException(
+                status_code=400,
+                detail="Select a valid actionable deadline from the analysis.",
+            )
+        date_item = dates[payload.date_index]
+        if not is_validated_actionable_deadline(date_item):
+            raise HTTPException(
+                status_code=400,
+                detail="A reminder can only be created from a confirmed actionable deadline.",
+            )
+        if resolve_deadline_iso_date(date_item) != payload.deadline_date:
+            raise HTTPException(
+                status_code=400,
+                detail="The reminder date must match the selected document deadline.",
+            )
+        source_date_index = payload.date_index
+        if any(
+            reminder.get("analysis_id") == payload.analysis_id
+            and reminder.get("source_date_index") == source_date_index
+            for reminder in db.reminders.list_by_user(current_user["id"])
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="A reminder already exists for this document deadline.",
+            )
+
+    valid_offset = (
+        payload.offset_type
+        if payload.offset_type in REMINDER_OFFSETS
+        else "one_day_before"
+    )
+    remind_at = compute_remind_at_iso(
+        payload.deadline_date, valid_offset, payload.custom_datetime
+    )
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    record = {
+        "id": str(uuid.uuid4()),
+        "user_id": current_user["id"],
+        "analysis_id": payload.analysis_id or None,
+        "source_date_index": source_date_index,
+        "title": payload.title.strip(),
+        "notes": (payload.notes or "").strip(),
+        "document_label": (payload.document_label or "Government Document").strip(),
+        "deadline_date": payload.deadline_date,
+        "remind_at": remind_at,
+        "offset_type": valid_offset,
+        "timezone": "Asia/Kolkata",
+        "status": "upcoming",
+        "completed_at": None,
+        "created_at": now,
+        "updated_at": now,
+    }
+    db.reminders.insert(record)
+    process_due_reminders()
+    return {"reminder": record}
+
+
+@router.get("")
+async def list_reminders(current_user: Dict[str, str] = Depends(get_current_user)):
+    reminders = db.reminders.list_by_user(current_user["id"])
+    logs = db.notification_logs.list_by_user(current_user["id"])
+    return {"reminders": reminders, "notification_logs": logs}
+
+
+@router.put("/{reminder_id}")
+async def update_reminder(
+    reminder_id: str,
+    payload: UpdateReminderRequest,
+    current_user: Dict[str, str] = Depends(get_current_user),
+):
+    existing = db.reminders.find_by_id_for_user(reminder_id, current_user["id"])
+    if not existing:
+        raise HTTPException(status_code=404, detail="Reminder not found.")
+
+    next_deadline = payload.deadline_date or existing["deadline_date"]
+    next_offset = (
+        payload.offset_type
+        if payload.offset_type in REMINDER_OFFSETS
+        else existing["offset_type"]
+    )
+    remind_at = compute_remind_at_iso(
+        next_deadline, next_offset, payload.custom_datetime
+    )
+
+    updated = db.reminders.update_for_user(
+        reminder_id,
+        current_user["id"],
+        {
+            "title": payload.title.strip() if payload.title else existing["title"],
+            "notes": (
+                payload.notes.strip()
+                if payload.notes is not None
+                else existing.get("notes", "")
+            ),
+            "deadline_date": next_deadline,
+            "offset_type": next_offset,
+            "remind_at": remind_at,
+            "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        },
+    )
+    return {"reminder": updated}
+
+
+@router.patch("/{reminder_id}/complete")
+async def toggle_complete_reminder(
+    reminder_id: str,
+    current_user: Dict[str, str] = Depends(get_current_user),
+):
+    existing = db.reminders.find_by_id_for_user(reminder_id, current_user["id"])
+    if not existing:
+        raise HTTPException(status_code=404, detail="Reminder not found.")
+
+    next_status = "upcoming" if existing.get("status") == "completed" else "completed"
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    updated = db.reminders.update_for_user(
+        reminder_id,
+        current_user["id"],
+        {
+            "status": next_status,
+            "completed_at": now if next_status == "completed" else None,
+            "updated_at": now,
+        },
+    )
+    return {"reminder": updated}
+
+
+@router.delete("/{reminder_id}")
+async def delete_reminder(
+    reminder_id: str,
+    current_user: Dict[str, str] = Depends(get_current_user),
+):
+    deleted = db.reminders.delete_for_user(reminder_id, current_user["id"])
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Reminder not found.")
+    return {"message": "Reminder deleted."}

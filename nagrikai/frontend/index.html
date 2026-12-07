@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>NagrikAI — Understand Government Documents & Official Notices</title>
+    <meta
+      name="description"
+      content="NagrikAI helps Indian citizens upload government documents, verify official portals, listen to explanations in 5 Indian languages, and track deadline reminders."
+    />
+    <!--
+      For Vercel / hosted static deployment, set the content attribute below to your
+      deployed Render or Railway FastAPI URL (e.g. https://nagrikai-api.onrender.com),
+      or configure window.NAGRIKAI_CONFIG.API_BASE_URL in js/config.js.
+      Leave empty for local development (auto-defaults to http://localhost:8000).
+    -->
+    <meta name="nagrikai-api-base" content="" />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@600;700;800&family=JetBrains+Mono:wght@500;700&family=Noto+Sans+Kannada:wght@400;600;700&family=Noto+Sans+Malayalam:wght@400;600;700&family=Noto+Sans+Tamil:wght@400;600;700&family=Noto+Sans+Telugu:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+
+    <!-- Tailwind CSS (required UI framework) -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = {
+        theme: {
+          extend: {
+            colors: {
+              nagrikGreen: '#0A5C44',
+              nagrikGreenDeep: '#074734',
+              nagrikCream: '#FBF6E6',
+              nagrikCreamSoft: '#F4EDD8',
+              nagrikCoral: '#F25438',
+              nagrikCoralHover: '#DC4327',
+              nagrikYellow: '#FFD233',
+              nagrikInk: '#152922',
+              nagrikMuted: '#4B6159',
+            },
+          },
+        },
+      };
+    </script>
+    <link rel="stylesheet" href="./css/styles.css" />
+  </head>
+  <body class="bg-[#FBF6E6] text-[#152922] antialiased">
+    <div id="app"></div>
+    <script type="module" src="./js/main.js"></script>
+  </body>
+</html>

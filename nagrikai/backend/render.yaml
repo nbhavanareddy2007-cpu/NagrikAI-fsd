@@ -1,0 +1,31 @@
+services:
+  - type: web
+    name: nagrikai-backend
+    runtime: python
+    plan: free
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: MONGODB_DB_NAME
+        value: nagrikai_dev
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: OCR_PROVIDER
+        value: auto
+      - key: TRANSLATION_PROVIDER
+        value: llm
+      - key: TTS_PROVIDER
+        value: browser_web_speech
+      - key: GEMINI_MODEL
+        value: gemini-2.5-flash
+      - key: MONGODB_URI
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false

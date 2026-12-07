@@ -1,0 +1,68 @@
+:root {
+  --nagrik-green: #0a5c44;
+  --nagrik-green-deep: #074734;
+  --nagrik-cream: #fbf6e6;
+  --nagrik-cream-soft: #f4edd8;
+  --nagrik-coral: #f25438;
+  --nagrik-coral-hover: #dc4327;
+  --nagrik-yellow: #ffd233;
+  --nagrik-ink: #152922;
+  --nagrik-muted: #4b6159;
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: var(--nagrik-cream);
+  color: var(--nagrik-ink);
+}
+
+body {
+  font-family:
+    'Plus Jakarta Sans',
+    'Noto Sans Kannada',
+    'Noto Sans Malayalam',
+    'Noto Sans Telugu',
+    'Noto Sans Tamil',
+    system-ui,
+    -apple-system,
+    sans-serif;
+  background-color: var(--nagrik-cream);
+  color: var(--nagrik-ink);
+  -webkit-font-smoothing: antialiased;
+  margin: 0;
+}
+
+h1,
+h2,
+h3,
+h4,
+.font-display {
+  font-family:
+    'Bricolage Grotesque',
+    'Plus Jakarta Sans',
+    'Noto Sans Kannada',
+    'Noto Sans Malayalam',
+    'Noto Sans Telugu',
+    'Noto Sans Tamil',
+    sans-serif;
+}
+
+.font-mono-tabular {
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.text-balance {
+  text-wrap: balance;
+}
+
+.line-clamp-2 {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
