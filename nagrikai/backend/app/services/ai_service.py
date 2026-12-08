@@ -16,7 +16,7 @@ from app.services.government_source_service import (
     match_official_sources,
     match_related_schemes,
 )
-from app.services.llm_provider import LlmProvider, get_llm_provider
+from app.services.llm_provider import AI_TIMEOUT_SECONDS, LlmProvider, get_llm_provider
 from app.services.ocr_service import OcrExtractionResult
 from app.services.security import mask_sensitive_identifiers
 from app.utils.date_parser import is_validated_actionable_deadline, parse_document_date
@@ -31,7 +31,7 @@ UNCERTAIN_DATE_EXPLANATIONS = {
 
 NON_DEADLINE_EXPLANATIONS = {
     "English": "This date is included for context and does not identify an action that must be completed by this date.",
-    "Kannada": "இந்த தேதி சூழலுக்காக மட்டும் சேர்க்கப்பட்டுள்ளது; இந்த தேதிக்குள் முடிக்க வேண்டிய செயலைக் குறிக்கவில்லை.",
+    "Kannada": "ಈ ದಿನಾಂಕವನ್ನು ಸಂದರ್ಭಕ್ಕಾಗಿ ಮಾತ್ರ ಸೇರಿಸಲಾಗಿದೆ; ಈ ದಿನಾಂಕದೊಳಗೆ ಪೂರ್ಣಗೊಳಿಸಬೇಕಾದ ಕ್ರಮವನ್ನು ಇದು ಸೂಚಿಸುವುದಿಲ್ಲ.",
     "Malayalam": "ഈ തീയതി സന്ദർഭത്തിനായി മാത്രമാണ്; ഈ തീയതിക്കുള്ളിൽ പൂർത്തിയാക്കേണ്ട നടപടിയെ ഇത് സൂചിപ്പിക്കുന്നില്ല.",
     "Telugu": "ఈ తేదీ సందర్భం కోసం మాత్రమే; ఈ తేదీలోపు పూర్తి చేయాల్సిన చర్యను ఇది సూచించదు.",
     "Tamil": "இந்த தேதி சூழலுக்காக மட்டுமே; இந்தத் தேதிக்குள் முடிக்க வேண்டிய செயலை இது குறிப்பிடவில்லை.",
@@ -1040,7 +1040,10 @@ def generate_server_speech_audio(text: str, language: str) -> Dict[str, str]:
         from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=AI_TIMEOUT_SECONDS * 1000),
+        )
         trimmed = text.strip()[:2200]
         prompt_text = f"Read the following citizen explanation clearly and calmly in {language}: {trimmed}"
         response = client.models.generate_content(

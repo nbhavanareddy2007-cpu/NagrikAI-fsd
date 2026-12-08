@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from datetime import datetime, timezone
 from typing import Dict
 from urllib.parse import urlsplit
@@ -18,7 +19,7 @@ from app.schemas.auth import (
     UpdateProfileRequest,
     PushSubscriptionRequest,
 )
-from app.services.security import get_current_user, hash_secret, verify_secret
+from app.services.security import get_current_user, hash_secret, sign_jwt, verify_secret
 
 router = APIRouter(prefix="/api/users", tags=["Users"])
 
@@ -53,7 +54,7 @@ def _validate_push_endpoint(endpoint: str) -> None:
 
 
 @router.get("/me")
-async def get_profile(current_user: Dict[str, str] = Depends(get_current_user)):
+def get_profile(current_user: Dict[str, str] = Depends(get_current_user)):
     user = db.users.find_by_id(current_user["id"])
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
@@ -61,7 +62,7 @@ async def get_profile(current_user: Dict[str, str] = Depends(get_current_user)):
 
 
 @router.put("/me")
-async def update_profile(
+def update_profile(
     payload: UpdateProfileRequest,
     current_user: Dict[str, str] = Depends(get_current_user),
 ):
@@ -80,7 +81,7 @@ async def update_profile(
 
 
 @router.put("/me/language")
-async def update_language(
+def update_language(
     payload: UpdateLanguageRequest,
     current_user: Dict[str, str] = Depends(get_current_user),
 ):
@@ -100,7 +101,7 @@ async def update_language(
 
 
 @router.put("/me/notification-preferences")
-async def update_notification_preferences(
+def update_notification_preferences(
     payload: UpdateNotificationPreferencesRequest,
     current_user: Dict[str, str] = Depends(get_current_user),
 ):
@@ -135,7 +136,7 @@ async def update_notification_preferences(
 
 
 @router.post("/me/push-subscriptions", status_code=201)
-async def save_push_subscription(
+def save_push_subscription(
     payload: PushSubscriptionRequest,
     current_user: Dict[str, str] = Depends(get_current_user),
 ):
@@ -167,7 +168,7 @@ async def save_push_subscription(
 
 
 @router.delete("/me/push-subscriptions")
-async def remove_push_subscription(
+def remove_push_subscription(
     payload: DeletePushSubscriptionRequest,
     current_user: Dict[str, str] = Depends(get_current_user),
 ):
@@ -181,7 +182,7 @@ async def remove_push_subscription(
 
 
 @router.put("/me/password")
-async def update_password(
+def update_password(
     payload: UpdatePasswordRequest,
     current_user: Dict[str, str] = Depends(get_current_user),
 ):
@@ -208,7 +209,12 @@ async def update_password(
         user["id"],
         {
             "password_hash": hash_secret(payload.new_password),
+            # Signs out every other session; this one gets a fresh token below.
+            "password_changed_at": int(time.time()),
             "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         },
     )
-    return {"message": "Password updated successfully."}
+    return {
+        "message": "Password updated successfully.",
+        "token": sign_jwt(user["id"], user["email"]),
+    }

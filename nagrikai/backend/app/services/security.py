@@ -10,6 +10,7 @@ from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from app.config import get_settings
+from app.database import db
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 _EMAIL_RE = re.compile(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$")
@@ -57,10 +58,10 @@ def verify_jwt(token: str) -> Dict[str, str]:
     email = decoded.get("email")
     if not sub or not email:
         raise ValueError("Invalid authentication token payload.")
-    return {"id": str(sub), "email": str(email)}
+    return {"id": str(sub), "email": str(email), "iat": int(decoded.get("iat") or 0)}
 
 
-async def get_current_user(
+def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
 ) -> Dict[str, str]:
     if not credentials or credentials.scheme.lower() != "bearer":
@@ -68,13 +69,19 @@ async def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required. Please log in.",
         )
+    expired = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Your session has expired or is invalid. Please log in again.",
+    )
     try:
-        return verify_jwt(credentials.credentials.strip())
+        claims = verify_jwt(credentials.credentials.strip())
     except Exception:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Your session has expired or is invalid. Please log in again.",
-        )
+        raise expired
+    user = db.users.find_by_id(claims["id"])
+    # Tokens issued before the last password change are no longer valid.
+    if not user or claims["iat"] < int(user.get("password_changed_at") or 0):
+        raise expired
+    return {"id": claims["id"], "email": claims["email"]}
 
 
 def mask_sensitive_identifiers(text: str) -> str:

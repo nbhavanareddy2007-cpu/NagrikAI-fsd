@@ -9,7 +9,6 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from app.database import db
 from app.models.domain import REMINDER_OFFSETS
 from app.schemas.reminder import CreateReminderRequest, UpdateReminderRequest
-from app.services.reminder_service import process_due_reminders
 from app.services.security import get_current_user
 from app.utils.date_parser import (
     compute_remind_at_iso,
@@ -22,7 +21,7 @@ router = APIRouter(prefix="/api/reminders", tags=["Reminders"])
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
-async def create_reminder(
+def create_reminder(
     payload: CreateReminderRequest,
     current_user: Dict[str, str] = Depends(get_current_user),
 ):
@@ -96,19 +95,20 @@ async def create_reminder(
         "updated_at": now,
     }
     db.reminders.insert(record)
-    process_due_reminders()
+    # The scheduler picks up due reminders within 30 seconds; running it here
+    # would process every user's reminders inside this one request.
     return {"reminder": record}
 
 
 @router.get("")
-async def list_reminders(current_user: Dict[str, str] = Depends(get_current_user)):
+def list_reminders(current_user: Dict[str, str] = Depends(get_current_user)):
     reminders = db.reminders.list_by_user(current_user["id"])
     logs = db.notification_logs.list_by_user(current_user["id"])
     return {"reminders": reminders, "notification_logs": logs}
 
 
 @router.put("/{reminder_id}")
-async def update_reminder(
+def update_reminder(
     reminder_id: str,
     payload: UpdateReminderRequest,
     current_user: Dict[str, str] = Depends(get_current_user),
@@ -118,6 +118,17 @@ async def update_reminder(
         raise HTTPException(status_code=404, detail="Reminder not found.")
 
     next_deadline = payload.deadline_date or existing["deadline_date"]
+    if parse_document_date(next_deadline) != next_deadline:
+        raise HTTPException(status_code=400, detail="Enter a valid reminder date.")
+    if (
+        existing.get("analysis_id")
+        and existing.get("source_date_index") is not None
+        and next_deadline != existing["deadline_date"]
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="The reminder date must match the selected document deadline.",
+        )
     next_offset = (
         payload.offset_type
         if payload.offset_type in REMINDER_OFFSETS
@@ -125,6 +136,10 @@ async def update_reminder(
     )
     remind_at = compute_remind_at_iso(
         next_deadline, next_offset, payload.custom_datetime
+    )
+    # A new time means a new notification is due.
+    notified_at = (
+        existing.get("notified_at") if remind_at == existing.get("remind_at") else None
     )
 
     updated = db.reminders.update_for_user(
@@ -140,6 +155,8 @@ async def update_reminder(
             "deadline_date": next_deadline,
             "offset_type": next_offset,
             "remind_at": remind_at,
+            # A new time means a new notification is due.
+            "notified_at": notified_at,
             "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         },
     )
@@ -147,7 +164,7 @@ async def update_reminder(
 
 
 @router.patch("/{reminder_id}/complete")
-async def toggle_complete_reminder(
+def toggle_complete_reminder(
     reminder_id: str,
     current_user: Dict[str, str] = Depends(get_current_user),
 ):
@@ -170,7 +187,7 @@ async def toggle_complete_reminder(
 
 
 @router.delete("/{reminder_id}")
-async def delete_reminder(
+def delete_reminder(
     reminder_id: str,
     current_user: Dict[str, str] = Depends(get_current_user),
 ):

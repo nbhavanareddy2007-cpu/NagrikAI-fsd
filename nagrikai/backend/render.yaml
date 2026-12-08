@@ -29,3 +29,14 @@ services:
         sync: false
       - key: CORS_ORIGINS
         sync: false
+      # Signup and password reset send codes by email; without SMTP they return 503.
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false

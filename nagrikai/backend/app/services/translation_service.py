@@ -189,10 +189,12 @@ def _apply_translated_payload(
 def _google_translate_batch(texts: List[str], target_code: str, api_key: str) -> List[str]:
     if not texts:
         return []
-    url = f"https://translation.googleapis.com/language/translate/v2?key={api_key}"
+    # Key goes in a header, not the URL, so it never appears in error messages or logs.
+    url = "https://translation.googleapis.com/language/translate/v2"
     with httpx.Client(timeout=20.0) as client:
         resp = client.post(
             url,
+            headers={"x-goog-api-key": api_key},
             json={"q": texts, "target": target_code, "format": "text"},
         )
         resp.raise_for_status()

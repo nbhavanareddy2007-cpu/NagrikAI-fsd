@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
@@ -25,6 +26,31 @@ from app.services.security import get_current_user
 from app.services.translation_service import translate_stored_analysis
 
 router = APIRouter(tags=["Documents & Analysis"])
+logger = logging.getLogger("nagrikai.documents")
+
+# Stored alongside an analysis, never sent to the browser.
+_PRIVATE_KEYS = ("source", "translations")
+
+
+def _public(record: Dict[str, Any]) -> Dict[str, Any]:
+    return {k: v for k, v in record.items() if k not in _PRIVATE_KEYS}
+
+
+def _translated_view(record: Dict[str, Any], language: str) -> Dict[str, Any]:
+    """Translate from the original analysis (never from an earlier translation)."""
+    source = record.get("source") or _public(record)
+    if language == source.get("language"):
+        return source
+    cached = (record.get("translations") or {}).get(language)
+    if cached:
+        return cached
+    return translate_stored_analysis(source, language)
+
+
+def _server_error(exc: Exception, message: str) -> HTTPException:
+    # Provider errors can contain request URLs or keys: log them, show a generic message.
+    logger.exception("%s", message)
+    return HTTPException(status_code=500, detail=message)
 
 ALLOWED_MIME_TYPES = {
     "application/pdf",
@@ -34,7 +60,7 @@ ALLOWED_MIME_TYPES = {
 }
 
 @router.post("/api/documents/analyze")
-async def analyze_document(
+def analyze_document(
     file: UploadFile = File(...),
     selected_state: str = Form(...),
     language: str = Form("English"),
@@ -57,8 +83,9 @@ async def analyze_document(
         )
 
     settings = get_settings()
-    file_bytes = await file.read()
-    await file.close()
+    # Read at most limit + 1 bytes so an oversized upload is never held in memory whole.
+    file_bytes = file.file.read(settings.max_upload_bytes + 1)
+    file.file.close()
 
     if not file_bytes:
         raise HTTPException(
@@ -89,16 +116,18 @@ async def analyze_document(
     except LlmConfigurationError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=str(exc) or "Document analysis failed.") from exc
+        raise _server_error(exc, "Document analysis failed. Please try again.") from exc
 
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-    analysis_id = str(uuid.uuid4())
+    analysis_id: Optional[str] = None
     auto_created_reminders: List[Dict[str, Any]] = []
 
+    # Only saved analyses get an id; the frontend hides Q&A and translation without one.
     if (
         not analysis["state_mismatch"]
         and analysis["ocr_quality"] not in ("empty", "unreadable")
     ):
+        analysis_id = str(uuid.uuid4())
         record = {
             **analysis,
             "analysis_id": analysis_id,
@@ -122,13 +151,13 @@ async def analyze_document(
 
 
 @router.get("/api/analyses")
-async def list_analyses(current_user: Dict[str, str] = Depends(get_current_user)):
+def list_analyses(current_user: Dict[str, str] = Depends(get_current_user)):
     items = db.analyses.list_by_user(current_user["id"])
-    return {"analyses": items}
+    return {"analyses": [_public(item) for item in items]}
 
 
 @router.get("/api/analyses/{analysis_id}")
-async def get_analysis(
+def get_analysis(
     analysis_id: str,
     language: Optional[str] = Query(default=None),
     current_user: Dict[str, str] = Depends(get_current_user),
@@ -137,29 +166,20 @@ async def get_analysis(
     if not record:
         raise HTTPException(status_code=404, detail="Analysis record not found.")
 
-    if (
-        language
-        and language in SUPPORTED_LANGUAGES
-        and language != record.get("language")
-    ):
+    if language and language in SUPPORTED_LANGUAGES:
+        # Read-only: GET never changes the stored record.
         try:
-            translated = translate_stored_analysis(record, language)
-            saved = db.analyses.update_for_user(
-                analysis_id, current_user["id"], translated
-            )
-            return {"analysis": saved or translated}
+            return {"analysis": _public(_translated_view(record, language))}
         except LlmConfigurationError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(
-                status_code=500, detail=str(exc) or "Translation failed."
-            ) from exc
+            raise _server_error(exc, "Translation failed. Please try again.") from exc
 
-    return {"analysis": record}
+    return {"analysis": _public(record)}
 
 
 @router.post("/api/analyses/{analysis_id}/translate")
-async def translate_analysis(
+def translate_analysis(
     analysis_id: str,
     payload: TranslateAnalysisRequest,
     current_user: Dict[str, str] = Depends(get_current_user),
@@ -172,19 +192,26 @@ async def translate_analysis(
         raise HTTPException(status_code=404, detail="Analysis record not found.")
 
     try:
-        translated = translate_stored_analysis(record, payload.language)
-        saved = db.analyses.update_for_user(analysis_id, current_user["id"], translated)
-        return {"analysis": saved or translated}
+        view = _public(_translated_view(record, payload.language))
     except LlmConfigurationError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(
-            status_code=500, detail=str(exc) or "Translation failed."
-        ) from exc
+        raise _server_error(exc, "Translation failed. Please try again.") from exc
+
+    # The visible fields follow the chosen language; the original and every
+    # translation are kept so later switches start from the original text.
+    source = record.get("source") or _public(record)
+    translations = {**(record.get("translations") or {}), payload.language: view}
+    saved = db.analyses.update_for_user(
+        analysis_id,
+        current_user["id"],
+        {**view, "source": source, "translations": translations},
+    )
+    return {"analysis": _public(saved) if saved else view}
 
 
 @router.post("/api/analyses/{analysis_id}/ask")
-async def ask_question(
+def ask_question(
     analysis_id: str,
     payload: AskQuestionRequest,
     current_user: Dict[str, str] = Depends(get_current_user),
@@ -205,7 +232,7 @@ async def ask_question(
     )
     try:
         answer = answer_document_question(
-            analysis=record,
+            analysis=_public(record),
             question=payload.question.strip(),
             language=target_lang,
         )
@@ -213,13 +240,11 @@ async def ask_question(
     except LlmConfigurationError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(
-            status_code=500, detail=str(exc) or "Could not answer question."
-        ) from exc
+        raise _server_error(exc, "Could not answer the question. Please try again.") from exc
 
 
 @router.delete("/api/analyses/{analysis_id}")
-async def delete_analysis(
+def delete_analysis(
     analysis_id: str,
     current_user: Dict[str, str] = Depends(get_current_user),
 ):

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+from functools import lru_cache
 from typing import Any, Dict, List, Set
 
 from app.database import db
@@ -73,7 +75,6 @@ STATE_SIGNALS: Dict[str, List[str]] = {
         "ernakulam",
         "kozhikode",
         "thandapper",
-        "village office",
     ],
 }
 
@@ -124,10 +125,21 @@ def validate_official_url(url: str) -> bool:
     return url.strip() in get_verified_url_allowlist()
 
 
+@lru_cache(maxsize=None)
+def _signal_pattern(signal: str) -> re.Pattern[str]:
+    # Whole-word match, so "uan" doesn't fire inside "loan" or "issuance".
+    # Digits may follow, for reference-number prefixes such as "rd00123".
+    return re.compile(r"(?<![a-z0-9])" + re.escape(signal) + r"(?![a-z])")
+
+
+def _has_signal(signal: str, lower_text: str) -> bool:
+    return bool(_signal_pattern(signal).search(lower_text))
+
+
 def detect_authority_scope_from_text(text: str, ai_detected_state: str) -> Dict[str, Any]:
     lower = (text or "").lower()
 
-    central_hits = sum(1 for sig in CENTRAL_SIGNALS if sig in lower)
+    central_hits = sum(1 for sig in CENTRAL_SIGNALS if _has_signal(sig, lower))
 
     state_scores: Dict[str, int] = {
         "Karnataka": 0,
@@ -138,7 +150,7 @@ def detect_authority_scope_from_text(text: str, ai_detected_state: str) -> Dict[
 
     for state, signals in STATE_SIGNALS.items():
         for sig in signals:
-            if sig in lower:
+            if _has_signal(sig, lower):
                 state_scores[state] += 1
 
     sorted_states = sorted(state_scores.items(), key=lambda x: x[1], reverse=True)
@@ -151,7 +163,13 @@ def detect_authority_scope_from_text(text: str, ai_detected_state: str) -> Dict[
         return {"isCentral": True, "detectedState": "Central Government"}
 
     if top_score > 0:
-        return {"isCentral": False, "detectedState": top_state}
+        tied = [state for state, score in sorted_states if score == top_score]
+        if len(tied) == 1:
+            return {"isCentral": False, "detectedState": top_state}
+        # A tie is not evidence for either state: let the AI break it, else say Unknown.
+        if ai_detected_state in tied:
+            return {"isCentral": False, "detectedState": ai_detected_state}
+        return {"isCentral": False, "detectedState": "Unknown"}
 
     if ai_detected_state in (
         "Karnataka",

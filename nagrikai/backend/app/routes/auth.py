@@ -5,9 +5,11 @@ import hmac
 import logging
 import re
 import secrets
+import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from fastapi import APIRouter, HTTPException, status
 
@@ -32,6 +34,26 @@ _CODE_RE = re.compile(r"^\d{6}$")
 _CODE_TTL = timedelta(minutes=15)
 _CODE_RESEND_DELAY = timedelta(seconds=60)
 _MAX_CODE_ATTEMPTS = 5
+_LOGIN_WINDOW_SECONDS = 15 * 60
+_MAX_LOGIN_FAILURES = 5
+
+# shortcut: per-process memory, so each worker counts separately and a restart resets it;
+# move to the database if the app runs on several workers.
+_login_failures: Dict[str, List[float]] = {}
+_login_lock = threading.Lock()
+
+
+def _recent_login_failures(email: str) -> List[float]:
+    cutoff = time.monotonic() - _LOGIN_WINDOW_SECONDS
+    with _login_lock:
+        recent = [t for t in _login_failures.get(email, []) if t > cutoff]
+        _login_failures[email] = recent
+        return recent
+
+
+def _record_login_failure(email: str) -> None:
+    with _login_lock:
+        _login_failures.setdefault(email, []).append(time.monotonic())
 
 
 def sanitize_user(user: Dict[str, Any]) -> Dict[str, Any]:
@@ -90,15 +112,10 @@ def _issue_auth_code(user: Dict[str, Any], purpose: str) -> None:
 
 
 def _validate_auth_code(email: str, purpose: str, code: str) -> bool:
-    record = db.email_verifications.find_latest(email, purpose)
+    # Each check uses up an attempt first, atomically, so parallel guesses
+    # can't get past the limit.
+    record = db.email_verifications.consume_attempt(email, purpose, _MAX_CODE_ATTEMPTS)
     if not record:
-        return False
-    try:
-        attempts = int(record.get("attempts", 0))
-    except (TypeError, ValueError):
-        db.email_verifications.delete(email, purpose)
-        return False
-    if attempts >= _MAX_CODE_ATTEMPTS:
         return False
     try:
         expires_at = datetime.fromisoformat(
@@ -112,12 +129,9 @@ def _validate_auth_code(email: str, purpose: str, code: str) -> bool:
     if expires_at <= _utc_now():
         db.email_verifications.delete(email, purpose)
         return False
-    if not hmac.compare_digest(
+    return hmac.compare_digest(
         str(record.get("code_hash") or ""), _code_digest(email, purpose, code)
-    ):
-        db.email_verifications.increment_attempts(email, purpose)
-        return False
-    return True
+    )
 
 
 def _is_resend_rate_limited(email: str, purpose: str) -> bool:
@@ -136,6 +150,21 @@ def _is_resend_rate_limited(email: str, purpose: str) -> bool:
     return _utc_now() - created_at < _CODE_RESEND_DELAY
 
 
+def _is_stale_unverified(user: Dict[str, Any]) -> bool:
+    """An unverified account whose signup code has had time to expire."""
+    if user.get("is_verified", True):
+        return False
+    try:
+        created_at = datetime.fromisoformat(
+            str(user.get("created_at")).replace("Z", "+00:00")
+        )
+    except (TypeError, ValueError):
+        return True
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    return _utc_now() - created_at > _CODE_TTL
+
+
 def _require_smtp() -> None:
     if not is_smtp_configured():
         raise HTTPException(
@@ -145,7 +174,7 @@ def _require_smtp() -> None:
 
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
-async def register(payload: RegisterRequest):
+def register(payload: RegisterRequest):
     if len(payload.full_name.strip()) < 2:
         raise HTTPException(
             status_code=400,
@@ -163,7 +192,8 @@ async def register(payload: RegisterRequest):
         )
 
     normalized_email = payload.email.strip().lower()
-    if db.users.find_by_email(normalized_email):
+    existing = db.users.find_by_email(normalized_email)
+    if existing and not _is_stale_unverified(existing):
         raise HTTPException(
             status_code=409,
             detail="An account with this email already exists. Please log in.",
@@ -188,7 +218,12 @@ async def register(payload: RegisterRequest):
         "created_at": now,
         "updated_at": now,
     }
-    db.users.insert(new_user)
+    if existing:
+        # Replace an abandoned signup, so nobody can block an email by never verifying it.
+        new_user["id"] = existing["id"]
+        db.users.update_by_id(existing["id"], new_user)
+    else:
+        db.users.insert(new_user)
     try:
         _issue_auth_code(new_user, "email_verification")
     except RuntimeError as exc:
@@ -199,7 +234,7 @@ async def register(payload: RegisterRequest):
 
 
 @router.post("/verify-email")
-async def verify_email(payload: VerifyEmailRequest):
+def verify_email(payload: VerifyEmailRequest):
     normalized_email = payload.email.strip().lower()
     if not is_valid_email(normalized_email) or not _CODE_RE.fullmatch(
         payload.verification_code
@@ -231,7 +266,7 @@ async def verify_email(payload: VerifyEmailRequest):
 
 
 @router.post("/resend-verification")
-async def resend_verification(payload: ResendVerificationRequest):
+def resend_verification(payload: ResendVerificationRequest):
     normalized_email = payload.email.strip().lower()
     if not is_valid_email(normalized_email):
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
@@ -250,15 +285,21 @@ async def resend_verification(payload: ResendVerificationRequest):
 
 
 @router.post("/login")
-async def login(payload: LoginRequest):
+def login(payload: LoginRequest):
     if not is_valid_email(payload.email) or not payload.password:
         raise HTTPException(
             status_code=400, detail="Please enter a valid email address and password."
         )
 
     normalized_email = payload.email.strip().lower()
+    if len(_recent_login_failures(normalized_email)) >= _MAX_LOGIN_FAILURES:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed sign-in attempts. Please wait 15 minutes or reset your password.",
+        )
     user = db.users.find_by_email(normalized_email)
     if not user or not verify_secret(payload.password, user["password_hash"]):
+        _record_login_failure(normalized_email)
         raise HTTPException(status_code=401, detail="Invalid email or password.")
     if not user.get("is_verified", True):
         raise HTTPException(
@@ -271,7 +312,7 @@ async def login(payload: LoginRequest):
 
 
 @router.post("/request-password-reset")
-async def request_password_reset(payload: PasswordResetRequest):
+def request_password_reset(payload: PasswordResetRequest):
     normalized_email = payload.email.strip().lower()
     if not is_valid_email(normalized_email):
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
@@ -286,7 +327,7 @@ async def request_password_reset(payload: PasswordResetRequest):
 
 
 @router.post("/reset-password")
-async def reset_password(payload: ResetPasswordRequest):
+def reset_password(payload: ResetPasswordRequest):
     if not is_valid_email(payload.email):
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
     if len(payload.new_password) < 8:
@@ -320,6 +361,8 @@ async def reset_password(payload: ResetPasswordRequest):
         user["id"],
         {
             "password_hash": new_hash,
+            # Signs out every session issued before the reset.
+            "password_changed_at": int(time.time()),
             "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         },
     )

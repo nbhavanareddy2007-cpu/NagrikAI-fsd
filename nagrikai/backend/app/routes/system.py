@@ -11,12 +11,12 @@ router = APIRouter(tags=["System"])
 
 
 @router.get("/api/health")
-async def health_check():
+def health_check():
     return {"status": "ok", "service": "nagrikai-fastapi"}
 
 
 @router.get("/api/system/status")
-async def get_system_status():
+def get_system_status():
     settings = get_settings()
     return {
         "databaseMode": get_database_mode(),

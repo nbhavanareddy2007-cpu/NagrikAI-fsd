@@ -1,4 +1,6 @@
 import { getState, getAuthToken, setAuthToken, setState, subscribe } from './state.js';
+import { api, setUnauthorizedHandler } from './api.js';
+import { disableBrowserPush } from './browserPush.js';
 import { loadLandingPortals, renderLandingPage } from './components/landing.js';
 import { renderAuthPages } from './components/auth.js';
 import { loadDirectoryPortals, refreshWorkspaceData, renderDashboard } from './components/dashboard.js';
@@ -6,6 +8,30 @@ import { cleanupVoiceAssistant } from './components/voiceAssistant.js';
 import { UI_TRANSLATIONS } from './i18n.js';
 
 const appRoot = document.getElementById('app');
+
+function clearSession(patch = {}) {
+  const st = getState();
+  cleanupVoiceAssistant();
+  setAuthToken(null);
+  if (st.filePreviewUrl) URL.revokeObjectURL(st.filePreviewUrl);
+  setState({
+    user: null,
+    view: 'landing',
+    activeTab: 'overview',
+    analyses: [],
+    reminders: [],
+    notificationLogs: [],
+    notifications: [],
+    selectedState: '',
+    selectedFile: null,
+    filePreviewUrl: '',
+    activeAnalysis: null,
+    historyViewing: null,
+    authPendingEmail: '',
+    authResetRequested: false,
+    ...patch,
+  });
+}
 
 const handlers = {
   onChangeLanguage(lang) {
@@ -40,51 +66,38 @@ const handlers = {
     void loadDirectoryPortals();
   },
 
-  onLogout() {
+  async onLogout() {
     const st = getState();
     if (st.analyzing) return;
     const t = UI_TRANSLATIONS[st.language] || UI_TRANSLATIONS.English;
     if (!window.confirm(t.logoutConfirmMsg)) return;
 
-    console.trace('[NagrikAI DEBUG] onLogout was called');
-    cleanupVoiceAssistant();
-    setAuthToken(null);
-    if (st.filePreviewUrl) URL.revokeObjectURL(st.filePreviewUrl);
-    setState({
-      user: null,
-      view: 'landing',
-      activeTab: 'overview',
-      analyses: [],
-      reminders: [],
-      notificationLogs: [],
-      notifications: [],
-      selectedState: '',
-      selectedFile: null,
-      filePreviewUrl: '',
-      activeAnalysis: null,
-      historyViewing: null,
-      authPendingEmail: '',
-      authResetRequested: false,
-    });
+    // Stop push alerts to this device for the account that is logging out.
+    try {
+      await disableBrowserPush();
+    } catch {
+      // not subscribed, or offline: logging out matters more
+    }
+    clearSession();
   },
 };
+
+setUnauthorizedHandler(() => {
+  if (!getAuthToken()) return;
+  const t = UI_TRANSLATIONS[getState().language] || UI_TRANSLATIONS.English;
+  clearSession({ view: 'login', authInfo: t.sessionExpiredMsg, authError: '' });
+});
 
 function renderApp() {
   if (!appRoot) return;
   const st = getState();
-  console.log('[NagrikAI DEBUG] App state:', {
-   view: st.view,
-   hasUser: Boolean(st.user),
-   hasToken: Boolean(getAuthToken()),
-   activeTab: st.activeTab
-  });
 
   if (st.user && st.view === 'dashboard') {
     renderDashboard(appRoot, handlers);
     return;
   }
 
-  if (st.view === 'login' || st.view === 'signup' || st.view === 'reset-password') {
+  if (['login', 'signup', 'verify-email', 'reset-password'].includes(st.view)) {
     renderAuthPages(appRoot, handlers);
     return;
   }
@@ -94,6 +107,18 @@ function renderApp() {
 
 subscribe(renderApp);
 
-// Bootstrap initial view and fetch public verified portals preview
+async function restoreSession() {
+  const token = getAuthToken();
+  if (!token) return;
+  try {
+    const res = await api.getProfile();
+    if (res && res.user) handlers.onAuthenticated(res.user, token);
+  } catch {
+    setAuthToken(null); // expired or invalid: stay on the landing page
+  }
+}
+
+// Bootstrap initial view, restore a session kept across a refresh, and fetch public portals
 renderApp();
+void restoreSession();
 void loadLandingPortals();

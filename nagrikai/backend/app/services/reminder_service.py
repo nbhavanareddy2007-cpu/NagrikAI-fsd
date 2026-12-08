@@ -18,6 +18,8 @@ logger = logging.getLogger("nagrikai.scheduler")
 _scheduler: Optional[AsyncIOScheduler] = None
 _process_lock = threading.Lock()
 _RETRY_DELAY = timedelta(minutes=5)
+_MAX_ATTEMPTS = 3
+_CHANNELS = ("in_app", "email", "browser_push")
 
 
 _COMPLETED_CHANNEL_STATUSES = {
@@ -30,9 +32,24 @@ _COMPLETED_CHANNEL_STATUSES = {
 }
 
 
-def _channel_needs_attempt(channel: Dict[str, Any], now: datetime) -> bool:
+def _channel_done(channel: Dict[str, Any]) -> bool:
+    """Delivered, skipped on purpose, or out of retries."""
     status = channel.get("status")
     if status in _COMPLETED_CHANNEL_STATUSES:
+        return True
+    return status in {"failed", "partial"} and _attempts(channel) >= _MAX_ATTEMPTS
+
+
+def _attempts(channel: Dict[str, Any]) -> int:
+    try:
+        return int(channel.get("attempts") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _channel_needs_attempt(channel: Dict[str, Any], now: datetime) -> bool:
+    status = channel.get("status")
+    if _channel_done(channel):
         return False
     if status not in {"failed", "partial"}:
         return True
@@ -117,7 +134,11 @@ def process_due_reminders() -> None:
                         status = "disabled_by_preferences"
                         note = "In-app notifications are disabled for this account."
                     db.notification_logs.update_channel(
-                        log_data, "in_app", status, note
+                        log_data,
+                        "in_app",
+                        status,
+                        note,
+                        attempts=_attempts(in_app_channel) + 1,
                     )
 
                 email_channel = channels.get("email") or {}
@@ -148,7 +169,11 @@ def process_due_reminders() -> None:
                             "note": "Email notifications are disabled for this account.",
                         }
                     db.notification_logs.update_channel(
-                        log_data, "email", result["status"], result["note"]
+                        log_data,
+                        "email",
+                        result["status"],
+                        result["note"],
+                        attempts=_attempts(email_channel) + 1,
                     )
 
                 push_channel = channels.get("browser_push") or {}
@@ -185,6 +210,18 @@ def process_due_reminders() -> None:
                         push_result["status"],
                         push_result["note"],
                         sent_endpoints=push_result.get("sent_endpoints", []),
+                        attempts=_attempts(push_channel) + 1,
+                    )
+
+                # Once every channel is finished, stop picking this reminder up.
+                final_channels = (
+                    db.notification_logs.find_by_reminder(rem_id, remind_at) or {}
+                ).get("channels") or {}
+                if all(
+                    _channel_done(final_channels.get(name) or {}) for name in _CHANNELS
+                ):
+                    db.reminders.update_for_user(
+                        rem_id, user["id"], {"notified_at": now}
                     )
             except Exception as exc:
                 logger.warning(
