@@ -1,12 +1,29 @@
 /**
  * Centralized reactive application state.
- * Security note: JWT token is kept strictly in memory (never localStorage/sessionStorage).
+ * The JWT lives in sessionStorage: it survives a page refresh but is cleared
+ * when the tab closes (never localStorage, so it doesn't persist across sessions).
  */
 
-let authToken = null;
+const TOKEN_KEY = 'nagrikai_token';
+
+function readStoredToken() {
+  try {
+    return sessionStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null; // storage blocked (e.g. some private modes): stay in memory only
+  }
+}
+
+let authToken = readStoredToken();
 
 export function setAuthToken(token) {
   authToken = token || null;
+  try {
+    if (authToken) sessionStorage.setItem(TOKEN_KEY, authToken);
+    else sessionStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // storage blocked: the token still works for this page load
+  }
 }
 
 export function getAuthToken() {
@@ -40,6 +57,7 @@ const state = {
   notificationLogs: [],
   notifications: [],
   notificationError: '',
+  workspaceError: '',
   portals: [],
   systemStatus: null,
 
@@ -64,6 +82,7 @@ const state = {
   showCreateReminder: false,
   editingReminderId: null,
   remMsg: '',
+  remErr: '',
 
   // Portals directory filter
   portalStateFilter: 'All',

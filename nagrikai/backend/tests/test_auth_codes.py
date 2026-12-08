@@ -1,4 +1,3 @@
-import asyncio
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -42,24 +41,23 @@ class AuthCodeTests(unittest.TestCase):
             patch("app.routes.auth.db") as mocked_db,
             patch("app.routes.auth._utc_now", return_value=self.now),
         ):
-            mocked_db.email_verifications.find_latest.return_value = self.record
+            mocked_db.email_verifications.consume_attempt.return_value = self.record
             self.assertTrue(
                 _validate_auth_code(self.email, self.purpose, self.code)
             )
             mocked_db.email_verifications.delete.assert_not_called()
-            mocked_db.email_verifications.increment_attempts.assert_not_called()
 
     def test_rejects_wrong_code_and_counts_attempt(self):
         with (
             patch("app.routes.auth.db") as mocked_db,
             patch("app.routes.auth._utc_now", return_value=self.now),
         ):
-            mocked_db.email_verifications.find_latest.return_value = self.record
+            mocked_db.email_verifications.consume_attempt.return_value = self.record
             self.assertFalse(
                 _validate_auth_code(self.email, self.purpose, "000000")
             )
-            mocked_db.email_verifications.increment_attempts.assert_called_once_with(
-                self.email, self.purpose
+            mocked_db.email_verifications.consume_attempt.assert_called_once_with(
+                self.email, self.purpose, 5
             )
 
     def test_rejects_expired_or_exhausted_code(self):
@@ -73,7 +71,7 @@ class AuthCodeTests(unittest.TestCase):
             patch("app.routes.auth.db") as mocked_db,
             patch("app.routes.auth._utc_now", return_value=self.now),
         ):
-            mocked_db.email_verifications.find_latest.return_value = expired
+            mocked_db.email_verifications.consume_attempt.return_value = expired
             self.assertFalse(
                 _validate_auth_code(self.email, self.purpose, self.code)
             )
@@ -85,14 +83,11 @@ class AuthCodeTests(unittest.TestCase):
             patch("app.routes.auth.db") as mocked_db,
             patch("app.routes.auth._utc_now", return_value=self.now),
         ):
-            mocked_db.email_verifications.find_latest.return_value = {
-                **self.record,
-                "attempts": 5,
-            }
+            # No attempts left: the database returns nothing.
+            mocked_db.email_verifications.consume_attempt.return_value = None
             self.assertFalse(
                 _validate_auth_code(self.email, self.purpose, self.code)
             )
-            mocked_db.email_verifications.increment_attempts.assert_not_called()
 
     def test_login_blocks_unverified_account(self):
         user = {
@@ -106,7 +101,7 @@ class AuthCodeTests(unittest.TestCase):
             patch("app.routes.auth.verify_secret", return_value=True),
         ):
             with self.assertRaises(HTTPException) as raised:
-                asyncio.run(login(LoginRequest(email=self.email, password="secret")))
+                login(LoginRequest(email=self.email, password="secret"))
         self.assertEqual(raised.exception.status_code, 403)
 
     def test_registration_creates_unverified_user_without_login_token(self):
@@ -124,7 +119,7 @@ class AuthCodeTests(unittest.TestCase):
             patch("app.routes.auth._issue_auth_code"),
             patch("app.routes.auth.hash_secret", return_value="password-hash"),
         ):
-            result = asyncio.run(register(payload))
+            result = register(payload)
 
         self.assertNotIn("token", result)
         inserted_user = insert_user.call_args.args[0]
@@ -148,7 +143,7 @@ class AuthCodeTests(unittest.TestCase):
             patch("app.routes.auth.db.email_verifications.delete") as delete_code,
             patch("app.routes.auth.sign_jwt", return_value="session-token"),
         ):
-            result = asyncio.run(verify_email(payload))
+            result = verify_email(payload)
 
         self.assertEqual(result["token"], "session-token")
         self.assertTrue(result["user"]["is_verified"])
@@ -172,7 +167,7 @@ class AuthCodeTests(unittest.TestCase):
             patch("app.routes.auth.db.users.update_by_id") as update_user,
         ):
             with self.assertRaises(HTTPException) as raised:
-                asyncio.run(reset_password(payload))
+                reset_password(payload)
         self.assertEqual(raised.exception.status_code, 400)
         update_user.assert_not_called()
 
@@ -196,7 +191,7 @@ class AuthCodeTests(unittest.TestCase):
             patch("app.routes.auth.db.users.update_by_id") as update_user,
             patch("app.routes.auth.db.email_verifications.delete"),
         ):
-            result = asyncio.run(reset_password(payload))
+            result = reset_password(payload)
 
         self.assertIn("successfully", result["message"])
         update_patch = update_user.call_args.args[1]

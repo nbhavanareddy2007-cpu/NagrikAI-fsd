@@ -1,4 +1,3 @@
-import asyncio
 import threading
 import unittest
 from datetime import timedelta
@@ -49,11 +48,9 @@ class NotificationPreferenceTests(unittest.TestCase):
         with patch(
             "app.routes.users.db.users.update_by_id", return_value=updated_user
         ) as update_user:
-            asyncio.run(
-                update_notification_preferences(
+            update_notification_preferences(
                     payload, current_user={"id": "user-1"}
                 )
-            )
         saved_patch = update_user.call_args.args[1]
         self.assertEqual(
             saved_patch["notification_preferences"],
@@ -71,11 +68,9 @@ class NotificationPreferenceTests(unittest.TestCase):
             return_value=SimpleNamespace(push_configured=False),
         ):
             with self.assertRaises(HTTPException) as raised:
-                asyncio.run(
-                    update_notification_preferences(
+                update_notification_preferences(
                         payload, current_user={"id": "user-1"}
                     )
-                )
         self.assertEqual(raised.exception.status_code, 503)
 
     def test_due_reminder_uses_in_app_preference_without_sending_email(self):
@@ -289,9 +284,7 @@ class NotificationPreferenceTests(unittest.TestCase):
             "app.routes.notifications.db.notifications.list_by_user",
             return_value=notifications,
         ):
-            result = asyncio.run(
-                list_notifications(current_user={"id": "user-1"})
-            )
+            result = list_notifications(current_user={"id": "user-1"})
         self.assertEqual(result["unread_count"], 1)
 
 

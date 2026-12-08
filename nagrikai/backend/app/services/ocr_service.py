@@ -12,6 +12,7 @@ import httpx
 from PIL import Image
 
 from app.config import get_settings
+from app.services.llm_provider import AI_TIMEOUT_SECONDS
 from app.utils.text_metrics import detect_scripts, evaluate_text_metrics
 
 logger = logging.getLogger("nagrikai.ocr")
@@ -62,7 +63,10 @@ class GeminiVisionOcrProvider:
         from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=self.api_key)
+        client = genai.Client(
+            api_key=self.api_key,
+            http_options=types.HttpOptions(timeout=AI_TIMEOUT_SECONDS * 1000),
+        )
         prompt = (
             "Perform strict OCR transcription and legibility assessment on this document. "
             "Transcribe ONLY clearly readable headings, paragraphs, numbers, dates, tables, and stamps. "
@@ -141,7 +145,8 @@ class GoogleCloudVisionOcrProvider:
             return None
 
         encoded = base64.b64encode(image_bytes).decode("ascii")
-        url = f"https://vision.googleapis.com/v1/images:annotate?key={self.api_key}"
+        # Key goes in a header, not the URL, so it never appears in error messages or logs.
+        url = "https://vision.googleapis.com/v1/images:annotate"
         payload = {
             "requests": [
                 {
@@ -152,7 +157,9 @@ class GoogleCloudVisionOcrProvider:
         }
         try:
             with httpx.Client(timeout=20.0) as client:
-                resp = client.post(url, json=payload)
+                resp = client.post(
+                    url, headers={"x-goog-api-key": self.api_key}, json=payload
+                )
                 resp.raise_for_status()
                 body = resp.json()
             text = (

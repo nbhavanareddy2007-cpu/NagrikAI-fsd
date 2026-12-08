@@ -1,7 +1,7 @@
 import { SUPPORTED_LANGUAGES, SUPPORTED_STATES, UI_TRANSLATIONS } from '../i18n.js';
 import { api } from '../api.js';
 import { disableBrowserPush, enableBrowserPush } from '../browserPush.js';
-import { getState, setState } from '../state.js';
+import { getState, setAuthToken, setState } from '../state.js';
 import { escapeHtml, iconSvg, safeUrl } from '../utils/dom.js';
 import { renderAnalysisResult } from './analysisResult.js';
 import { stopVoiceAssistantSpeech } from './voiceAssistant.js';
@@ -9,19 +9,27 @@ import { stopVoiceAssistantSpeech } from './voiceAssistant.js';
 let analysisRequestInFlight = false;
 let workspaceRefreshInFlight = false;
 let workspaceRefreshQueued = false;
+let portalSearchTimer = null;
+let portalRequestSeq = 0;
 const DEFAULT_NOTIFICATION_PREFERENCES = {
-  in_app: false,
+  in_app: true,
   email: true,
   browser_push: false,
 };
 let reminderFormDraft = {
   title: '',
   document_label: '',
-  deadline_date: new Date().toISOString().slice(0, 10),
+  deadline_date: localDateString(),
   offset_type: 'one_day_before',
   custom_datetime: '',
   notes: '',
 };
+
+/** Today's date in the browser's own timezone (toISOString() would give the UTC date). */
+function localDateString(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
 
 export async function refreshWorkspaceData() {
   if (workspaceRefreshInFlight) {
@@ -46,9 +54,14 @@ export async function refreshWorkspaceData() {
           notificationLogs: rRes.notification_logs || [],
           notifications: nRes.notifications || [],
           systemStatus: sRes || null,
+          workspaceError: '',
         });
-      } catch {
-        // individual tabs display errors when needed
+      } catch (err) {
+        // An expired login is handled globally (back to the login page); show anything else.
+        if (getState().user) {
+          const t = UI_TRANSLATIONS[getState().language] || UI_TRANSLATIONS.English;
+          setState({ workspaceError: `${t.refreshErrorMsg} (${err.message || t.errorGeneric})` });
+        }
       }
     } while (workspaceRefreshQueued);
   } finally {
@@ -62,15 +75,17 @@ export async function loadDirectoryPortals() {
     st.portalStateFilter === 'Central Government / Not Sure'
       ? 'Central Government'
       : st.portalStateFilter;
+  const seq = ++portalRequestSeq;
   try {
     const res = await api.listOfficialSources(filter, st.portalQuery);
+    if (seq !== portalRequestSeq) return; // a newer search already started; drop this reply
     setState({ portals: res.sources || [] }, false);
     const grid = document.getElementById('portals-results-grid');
     if (grid) {
       paintPortalsGrid(grid, res.sources || [], UI_TRANSLATIONS[st.language] || UI_TRANSLATIONS.English);
     }
   } catch {
-    setState({ portals: [] }, false);
+    if (seq === portalRequestSeq) setState({ portals: [] }, false);
   }
 }
 
@@ -381,6 +396,13 @@ export function renderDashboard(container, handlers) {
         </header>
 
         <main class="flex-1 p-5 sm:p-8 max-w-6xl w-full mx-auto space-y-6">
+          ${
+            st.workspaceError
+              ? `<div role="alert" class="rounded-2xl bg-[#F25438]/10 text-[#F25438] px-4 py-3 text-sm font-semibold">
+                  ${escapeHtml(st.workspaceError)}
+                </div>`
+              : ''
+          }
           ${renderTabBody(st, t, user, upcomingReminders, completedReminders)}
         </main>
       </div>
@@ -774,6 +796,13 @@ function renderTabBody(st, t, user, upcomingReminders, completedReminders) {
           st.remMsg
             ? `<div class="rounded-2xl bg-[#0A5C44]/10 text-[#0A5C44] px-4 py-3 text-sm font-semibold">
                 ${escapeHtml(st.remMsg)}
+              </div>`
+            : ''
+        }
+        ${
+          st.remErr
+            ? `<div role="alert" class="rounded-2xl bg-[#F25438]/10 text-[#F25438] px-4 py-3 text-sm font-semibold">
+                ${escapeHtml(st.remErr)}
               </div>`
             : ''
         }
@@ -1485,7 +1514,7 @@ function wireTabEvents(container, st, t, user, handlers) {
       reminderFormDraft = {
         title: '',
         document_label: '',
-        deadline_date: new Date().toISOString().slice(0, 10),
+        deadline_date: localDateString(),
         offset_type: 'one_day_before',
         custom_datetime: '',
         notes: '',
@@ -1494,6 +1523,7 @@ function wireTabEvents(container, st, t, user, handlers) {
         editingReminderId: null,
         showCreateReminder: true,
         remMsg: '',
+        remErr: '',
       });
     });
 
@@ -1532,7 +1562,8 @@ function wireTabEvents(container, st, t, user, handlers) {
           setState({
             showCreateReminder: false,
             editingReminderId: null,
-            remMsg: t.updateReminderBtn,
+            remMsg: t.reminderSavedMsg,
+            remErr: '',
           });
         } else {
           await api.createReminder({
@@ -1546,19 +1577,27 @@ function wireTabEvents(container, st, t, user, handlers) {
           setState({
             showCreateReminder: false,
             editingReminderId: null,
-            remMsg: t.scheduleReminderTitle,
+            remMsg: t.reminderSavedMsg,
+            remErr: '',
           });
         }
         await refreshWorkspaceData();
       } catch (err) {
-        setState({ remMsg: err.message || t.errorGeneric });
+        setState({ remErr: err.message || t.errorGeneric, remMsg: '' });
       }
     });
 
     container.querySelectorAll('[data-rem-toggle]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        await api.toggleCompleteReminder(btn.dataset.remToggle);
-        await refreshWorkspaceData();
+        btn.disabled = true;
+        try {
+          await api.toggleCompleteReminder(btn.dataset.remToggle);
+          setState({ remErr: '', remMsg: '' }, false);
+          await refreshWorkspaceData();
+        } catch (err) {
+          btn.disabled = false;
+          setState({ remErr: err.message || t.errorGeneric, remMsg: '' });
+        }
       });
     });
 
@@ -1578,14 +1617,23 @@ function wireTabEvents(container, st, t, user, handlers) {
           editingReminderId: rem.id,
           showCreateReminder: true,
           remMsg: '',
+          remErr: '',
         });
       });
     });
 
     container.querySelectorAll('[data-rem-delete]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        await api.deleteReminder(btn.dataset.remDelete);
-        await refreshWorkspaceData();
+        if (!window.confirm(t.deleteReminderConfirm)) return;
+        btn.disabled = true;
+        try {
+          await api.deleteReminder(btn.dataset.remDelete);
+          setState({ remErr: '', remMsg: '' }, false);
+          await refreshWorkspaceData();
+        } catch (err) {
+          btn.disabled = false;
+          setState({ remErr: err.message || t.errorGeneric, remMsg: '' });
+        }
       });
     });
   }
@@ -1651,8 +1699,15 @@ function wireTabEvents(container, st, t, user, handlers) {
 
     container.querySelectorAll('[data-hist-delete]').forEach((btn) => {
       btn.addEventListener('click', async () => {
-        await api.deleteAnalysis(btn.dataset.histDelete);
-        await refreshWorkspaceData();
+        if (!window.confirm(t.deleteAnalysisConfirm)) return;
+        btn.disabled = true;
+        try {
+          await api.deleteAnalysis(btn.dataset.histDelete);
+          await refreshWorkspaceData();
+        } catch (err) {
+          btn.disabled = false;
+          setState({ workspaceError: err.message || t.errorGeneric });
+        }
       });
     });
   }
@@ -1665,7 +1720,9 @@ function wireTabEvents(container, st, t, user, handlers) {
 
     container.querySelector('#portals-search-input')?.addEventListener('input', (e) => {
       setState({ portalQuery: e.target.value }, false);
-      void loadDirectoryPortals();
+      // Wait for a pause in typing instead of sending one request per keystroke.
+      clearTimeout(portalSearchTimer);
+      portalSearchTimer = setTimeout(() => void loadDirectoryPortals(), 300);
     });
 
     container.querySelectorAll('[data-dir-state]').forEach((btn) => {
@@ -1690,7 +1747,7 @@ function wireTabEvents(container, st, t, user, handlers) {
           full_name: String(fd.get('full_name') || '').trim(),
           preferred_state: String(fd.get('preferred_state') || user.preferred_state),
         });
-        setState({ user: res.user, profMsg: t.saveChangesBtn, profErr: '' });
+        setState({ user: res.user, profMsg: t.profileSavedMsg, profErr: '' });
       } catch (err) {
         setState({ profErr: err.message || t.errorGeneric, profMsg: '' });
       }
@@ -1706,6 +1763,8 @@ function wireTabEvents(container, st, t, user, handlers) {
           new_password: String(fd.get('new_password') || ''),
           confirm_password: String(fd.get('confirm_password') || ''),
         });
+        // The server signs out other sessions on a password change and returns a fresh token for this one.
+        if (res.token) setAuthToken(res.token);
         setState({ pwdMsg: res.message, pwdErr: '' });
       } catch (err) {
         setState({ pwdErr: err.message || t.errorGeneric, pwdMsg: '' });

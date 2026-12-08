@@ -13,13 +13,13 @@ This `nagrikai/` directory contains the complete migrated codebase (`nagrikai/fr
 3. **Modular Non-Mandatory OCR**: `backend/app/services/ocr_service.py` uses **PyMuPDF (`fitz`)** in-memory for PDFs and routes scanned PDFs/images through `OCR_PROVIDER` (`auto` -> `gemini_vision` / `google_cloud_vision` / optional lazy-imported `tesseract`). Tesseract is strictly optional.
 4. **Modular AI Providers (`gemini` Primary, `openai` Optional)**: `backend/app/services/llm_provider.py` keeps Gemini as primary and OpenAI as an optional alternative, raising explicit configuration errors rather than assuming keys or models.
 5. **Citizen Account Security**: Email verification is required before login, password recovery uses a one-time email code, and authentication codes are time-limited and attempt-limited.
-6. **Notification Preferences**: Reminder email is enabled by default; in-app and browser push channels are opt-in. In-app alerts can be read or dismissed in the notification center.
+6. **Notification Preferences**: Reminder email and in-app alerts are enabled by default; browser push is opt-in. In-app alerts can be read or dismissed in the notification center.
 7. **Browser Push & Retry Safety**: VAPID-configured Web Push subscriptions are stored per user/device; expired subscriptions are removed and failed channel deliveries retry without repeating channels already delivered.
 8. **Zero Raw Document Retention (Privacy Guarantee)**: Uploaded PDF/image bytes are processed strictly in-memory (`del file_bytes` after extraction) and raw OCR text is never persisted to `document_analyses`.
 9. **Browser Web Speech API Voice Assistant**: `frontend/js/components/voiceAssistant.js` implements automatic playback on every classification result, **Play**, **Pause**, **Resume**, **Stop Voice**, **Replay**, **Volume**, and voice/text Q&A. If an Indic browser voice (`kn-IN`, `ml-IN`, `te-IN`, `ta-IN`) is missing on the device, it safely shows a notice and displays the full spoken explanation script without crashing.
 10. **Future Server-Side TTS Architecture Hook**: Includes `POST /api/tts/speak` (`routes/tts.py`), `TTS_PROVIDER` config (`browser_web_speech` default), and `api.speakText()` hook in `voiceAssistant.js` ready for future server audio synthesis.
 11. **Verified Government Dataset Allowlist**: `government_source_service.py` validates every returned portal and scheme URL against the loaded `official_sources.json` (22 portals) and `government_schemes.json` (7 schemes) allowlists—never inventing URLs, deadlines, or eligibility criteria.
-12. **Configurable Frontend API Base URL**: `frontend/js/config.js` resolves `window.NAGRIKAI_CONFIG.API_BASE_URL`, `<meta name="nagrikai-api-base">`, `?api=` query param, or defaults to `http://localhost:8000` locally.
+12. **Configurable Frontend API Base URL**: `frontend/js/config.js` resolves `window.NAGRIKAI_CONFIG.API_BASE_URL`, `<meta name="nagrikai-api-base">`, `?api=` query param (localhost only), or defaults to `http://localhost:8000` locally.
 13. **Complete Documentation & Config**: Includes `.env.example`, `requirements.txt`, `.gitignore`, `render.yaml`, `vercel.json`, API documentation, and deployment instructions.
 14. **Non-Destructive Isolation**: All legacy files outside `nagrikai/` remain untouched.
 
@@ -139,7 +139,7 @@ uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
 Interactive Swagger docs are available at `http://localhost:8000/docs`.
 
-> **Note:** If `MONGODB_URI` is left blank or points to the placeholder template, the backend automatically uses an isolated local JSON persistence store under `nagrikai/backend/nagrikai_dev_store/` so local tests do not touch production databases.
+> **Note:** If `MONGODB_URI` is left blank or points to the placeholder template, the backend automatically uses an isolated local JSON persistence store under `nagrikai/backend/nagrikai_dev_store/` so local tests do not touch production databases. With `APP_ENV=production` the backend refuses to start without a working `MONGODB_URI` and a `JWT_SECRET`, so a production deploy can never silently fall back to that local file.
 
 ### 2. Frontend (HTML + Tailwind CSS + Vanilla ES Modules)
 

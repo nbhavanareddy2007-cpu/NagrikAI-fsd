@@ -4,12 +4,13 @@
  * Resolution order:
  * 1. Explicit runtime global: window.NAGRIKAI_CONFIG?.API_BASE_URL
  * 2. Meta tag in index.html: <meta name="nagrikai-api-base" content="https://..." />
- * 3. URL query override (?api=https://...) for quick staging testing (http/https only)
+ * 3. URL query override (?api=https://...), only when the page itself runs on localhost
  * 4. Local development fallback: http://localhost:8000 when running on localhost / 127.0.0.1 / file://
  * 5. Same-origin ('') when deployed behind a reverse proxy.
  */
 
 const DEFAULT_LOCAL_BACKEND = 'http://localhost:8000';
+const LOCAL_HOSTS = ['localhost', '127.0.0.1', '0.0.0.0'];
 
 function normalizeUrl(raw) {
   if (!raw || typeof raw !== 'string') return '';
@@ -26,28 +27,22 @@ export function getApiBaseUrl() {
     const fromWin = normalizeUrl(winCfg);
     if (fromWin) return fromWin;
 
-    try {
-      const params = new URLSearchParams(window.location.search);
-      const fromQuery = normalizeUrl(params.get('api'));
+    const host = window.location.hostname;
+    const proto = window.location.protocol;
+    const isLocal = proto === 'file:' || LOCAL_HOSTS.includes(host);
+
+    // Only on localhost: on the live site a shared ?api= link could send logins
+    // and uploaded ID documents to someone else's server.
+    if (isLocal) {
+      const fromQuery = normalizeUrl(new URLSearchParams(window.location.search).get('api'));
       if (fromQuery) return fromQuery;
-    } catch {
-      // ignore invalid URL search params
     }
 
     const meta = document.querySelector('meta[name="nagrikai-api-base"]');
     const fromMeta = normalizeUrl(meta ? meta.getAttribute('content') : '');
     if (fromMeta) return fromMeta;
 
-    const host = window.location.hostname;
-    const proto = window.location.protocol;
-    if (
-      proto === 'file:' ||
-      host === 'localhost' ||
-      host === '127.0.0.1' ||
-      host === '0.0.0.0'
-    ) {
-      return DEFAULT_LOCAL_BACKEND;
-    }
+    if (isLocal) return DEFAULT_LOCAL_BACKEND;
   }
   return '';
 }

@@ -13,7 +13,7 @@ router = APIRouter(tags=["Official Sources & Schemes"])
 
 
 @router.get("/api/official-sources")
-async def list_official_sources(
+def list_official_sources(
     state: str = Query(default=""),
     q: str = Query(default=""),
 ):
@@ -41,7 +41,7 @@ async def list_official_sources(
 
 
 @router.get("/api/official-sources/match")
-async def match_sources(
+def match_sources(
     text: str = Query(default=""),
     state: str = Query(default="Central Government / Not Sure"),
     is_central: bool = Query(default=False),
@@ -66,7 +66,7 @@ async def match_sources(
 
 
 @router.get("/api/government-schemes")
-async def list_government_schemes(state: str = Query(default="")):
+def list_government_schemes(state: str = Query(default="")):
     schemes = db.government_schemes.list_all()
     if state and state != "All":
         state_lower = state.lower()

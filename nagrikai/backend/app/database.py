@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -65,7 +66,10 @@ def _read_local_store() -> Dict[str, List[Dict[str, Any]]]:
 def _write_local_store(data: Dict[str, List[Dict[str, Any]]]) -> None:
     with _lock:
         _LOCAL_STORE_DIR.mkdir(parents=True, exist_ok=True)
-        _LOCAL_STORE_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        # Write then rename, so a crash mid-write can't leave a half-written store.
+        tmp_file = _LOCAL_STORE_FILE.with_suffix(".tmp")
+        tmp_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(tmp_file, _LOCAL_STORE_FILE)
 
 
 def init_database() -> None:
@@ -130,13 +134,21 @@ def init_database() -> None:
             logger.info("Connected to MongoDB Atlas database '%s'.", db_name)
             return
         except PyMongoError as exc:
+            if settings.is_production:
+                raise RuntimeError(
+                    "MongoDB connection failed in production; refusing to start "
+                    "on the local dev store, which would lose data."
+                ) from exc
             logger.warning(
                 "MongoDB Atlas connection failed (%s); falling back to local dev store.",
                 exc,
             )
             _mongo_client = None
             _mongo_db = None
+    elif settings.is_production:
+        raise RuntimeError("MONGODB_URI must be set when APP_ENV=production.")
 
+    # shortcut: the JSON store is single-process only; fine for local dev, never for production.
     _database_mode = "local_dev_store"
     _read_local_store()
     logger.info(
@@ -297,6 +309,37 @@ class _EmailVerificationsRepo:
             store["email_verifications"].append(dict(record))
             _write_local_store(store)
 
+    def consume_attempt(
+        self, email: str, purpose: str, max_attempts: int
+    ) -> Optional[Dict[str, Any]]:
+        """Atomically use up one attempt; returns the record, or None if none are left."""
+        normalized = email.strip().lower()
+        if _mongo_db is not None:
+            return _mongo_db["email_verifications"].find_one_and_update(
+                {
+                    "email": normalized,
+                    "purpose": purpose,
+                    "attempts": {"$lt": max_attempts},
+                },
+                {"$inc": {"attempts": 1}},
+                projection={"_id": 0},
+            )
+        with _lock:
+            store = _read_local_store()
+            for record in store["email_verifications"]:
+                if record.get("email") == normalized and record.get("purpose") == purpose:
+                    try:
+                        attempts = int(record.get("attempts", 0))
+                    except (TypeError, ValueError):
+                        return None
+                    if attempts >= max_attempts:
+                        return None
+                    found = dict(record)
+                    record["attempts"] = attempts + 1
+                    _write_local_store(store)
+                    return found
+        return None
+
     def increment_attempts(self, email: str, purpose: str) -> None:
         normalized = email.strip().lower()
         if _mongo_db is not None:
@@ -441,14 +484,21 @@ class _RemindersRepo:
         if _mongo_db is not None:
             return list(
                 _mongo_db["reminders"].find(
-                    {"status": "upcoming", "remind_at": {"$lte": now_iso}}, {"_id": 0}
+                    {
+                        "status": "upcoming",
+                        "remind_at": {"$lte": now_iso},
+                        "notified_at": None,
+                    },
+                    {"_id": 0},
                 )
             )
         store = _read_local_store()
         return [
             r
             for r in store["reminders"]
-            if r.get("status") == "upcoming" and (r.get("remind_at") or "") <= now_iso
+            if r.get("status") == "upcoming"
+            and (r.get("remind_at") or "") <= now_iso
+            and not r.get("notified_at")
         ]
 
     def find_by_id_for_user(
@@ -533,11 +583,13 @@ class _NotificationLogsRepo:
         status: str,
         note: str,
         sent_endpoints: Optional[List[str]] = None,
+        attempts: int = 1,
     ) -> None:
         channel_result: Dict[str, Any] = {
             "status": status,
             "note": note,
             "updated_at": log["sent_at"],
+            "attempts": attempts,
         }
         if sent_endpoints is not None:
             channel_result["sent_endpoints"] = sent_endpoints

@@ -16,7 +16,7 @@ def _read_timestamp() -> str:
 
 
 @router.get("")
-async def list_notifications(current_user: Dict[str, str] = Depends(get_current_user)):
+def list_notifications(current_user: Dict[str, str] = Depends(get_current_user)):
     items = db.notifications.list_by_user(current_user["id"])
     return {
         "notifications": items,
@@ -25,7 +25,7 @@ async def list_notifications(current_user: Dict[str, str] = Depends(get_current_
 
 
 @router.patch("/{notification_id}/read")
-async def mark_notification_read(
+def mark_notification_read(
     notification_id: str,
     current_user: Dict[str, str] = Depends(get_current_user),
 ):
@@ -38,7 +38,7 @@ async def mark_notification_read(
 
 
 @router.patch("/read-all")
-async def mark_all_notifications_read(
+def mark_all_notifications_read(
     current_user: Dict[str, str] = Depends(get_current_user),
 ):
     updated_count = db.notifications.mark_all_read_for_user(

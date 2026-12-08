@@ -24,6 +24,13 @@ function getErrorMessage(path, status, data) {
   return detail || `Request failed (${status})`;
 }
 
+let onUnauthorized = null;
+
+/** Called when the backend rejects our token (expired, or password changed elsewhere). */
+export function setUnauthorizedHandler(fn) {
+  onUnauthorized = fn;
+}
+
 async function request(path, options = {}) {
   const baseUrl = getApiBaseUrl();
   const headers = { ...(options.headers || {}) };
@@ -49,6 +56,9 @@ async function request(path, options = {}) {
   }
 
   const data = await response.json().catch(() => ({}));
+  if (response.status === 401 && token && onUnauthorized) {
+    onUnauthorized();
+  }
   if (!response.ok) {
     throw new Error(getErrorMessage(path, response.status, data));
   }

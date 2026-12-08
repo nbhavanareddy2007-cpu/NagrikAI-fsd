@@ -9,6 +9,9 @@ from app.config import get_settings
 
 logger = logging.getLogger("nagrikai.llm")
 
+# Upper bound for one AI call, so a hung provider can't hold a request forever.
+AI_TIMEOUT_SECONDS = 90
+
 
 class LlmConfigurationError(RuntimeError):
     """Raised when the selected LLM provider lacks explicit API key or model configuration."""
@@ -66,7 +69,10 @@ class GeminiLlmProvider:
         from google import genai
         from google.genai import types
 
-        client = genai.Client(api_key=self.api_key)
+        client = genai.Client(
+            api_key=self.api_key,
+            http_options=types.HttpOptions(timeout=AI_TIMEOUT_SECONDS * 1000),
+        )
         config_kwargs: Dict[str, Any] = {
             "system_instruction": system_instruction,
         }
@@ -129,7 +135,7 @@ class OpenAiLlmProvider:
     ) -> str:
         from openai import OpenAI
 
-        client = OpenAI(api_key=self.api_key)
+        client = OpenAI(api_key=self.api_key, timeout=AI_TIMEOUT_SECONDS)
         sys_content = system_instruction
         if response_json_schema is not None:
             sys_content += (

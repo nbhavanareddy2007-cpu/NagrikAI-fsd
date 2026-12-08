@@ -73,7 +73,7 @@ REMINDER_OFFSETS: Tuple[str, ...] = (
 )
 
 DEFAULT_NOTIFICATION_PREFERENCES = {
-    "in_app": False,
+    "in_app": True,
     "email": True,
     "browser_push": False,
 }
