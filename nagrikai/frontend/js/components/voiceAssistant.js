@@ -27,6 +27,28 @@ let qaState = {
 
 const serverAudioCache = new Map();
 
+// The dashboard rebuilds its DOM on every state change, so speech events must update
+// the panel that is on screen now, not the one that was mounted when playback began.
+let currentMount = null; // { container, analysis, language }
+
+function refreshMountedPanel() {
+  const mount = currentMount;
+  if (!mount || !mount.container.isConnected) return;
+  mountVoiceAssistant(mount.container, {
+    analysis: mount.analysis,
+    language: mount.language,
+    autoPlayOnMount: false,
+  });
+}
+
+/**
+ * Auto-play runs once per analysis+language so re-renders don't restart speech.
+ * Call this before an explicit request to play (e.g. "Listen again", a new result).
+ */
+export function allowVoiceAutoPlayAgain() {
+  lastAutoPlayedKey = '';
+}
+
 export function buildSpokenScript(analysis) {
   if (!analysis) return '';
   if (!analysis.is_project_relevant || analysis.state_mismatch) {
@@ -112,6 +134,7 @@ export function cleanupVoiceAssistant() {
     }
     activeRecognition = null;
   }
+  currentMount = null;
   lastAutoPlayedKey = '';
   autoplayBlocked = false;
   voiceNotice = '';
@@ -331,7 +354,8 @@ export function mountVoiceAssistant(container, { analysis, language, autoPlayOnM
     showTranscript = false;
   }
 
-  const rerender = () => mountVoiceAssistant(container, { analysis, language, autoPlayOnMount: false });
+  currentMount = { container, analysis, language };
+  const rerender = refreshMountedPanel;
 
   // Automatic playback on initial analysis mount
   const autoKey = `${analysis.analysis_id || 'temp'}-${language}`;

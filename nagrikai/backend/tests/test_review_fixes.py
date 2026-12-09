@@ -1,22 +1,31 @@
 """Regression tests for the code-review fixes (one test per fixed bug)."""
 
+from io import BytesIO
 import tempfile
 import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from fastapi import HTTPException
+from fastapi import HTTPException, UploadFile
 from fastapi.security import HTTPAuthorizationCredentials
+from starlette.datastructures import Headers
 
 from app import database
 from app.routes import auth as auth_routes
-from app.routes.documents import _public, _translated_view
-from app.routes.reminders import update_reminder
-from app.schemas.auth import LoginRequest
-from app.schemas.reminder import UpdateReminderRequest
+from app.routes.documents import (
+    _build_auto_reminder_records,
+    _public,
+    _translated_view,
+    analyze_document,
+)
+from app.routes.reminders import create_reminder, update_reminder
+from app.routes.users import update_profile
+from app.schemas.auth import LoginRequest, UpdateProfileRequest
+from app.schemas.reminder import CreateReminderRequest, UpdateReminderRequest
 from app.services.government_source_service import detect_authority_scope_from_text
 from app.services.security import get_current_user, sign_jwt
 
@@ -150,6 +159,112 @@ class TranslationSourceTests(unittest.TestCase):
         self.assertNotIn("source", _public(stored))
 
 
+class AutomaticReminderTests(unittest.TestCase):
+    def test_only_future_validated_deadlines_create_reminders(self):
+        future = {
+            "date_type": "payment_deadline",
+            "original_date_text": "24/06/2026",
+            "normalized_date": "2026-06-24",
+            "surrounding_context": "Payment is due by 24/06/2026.",
+            "associated_action": "Payment",
+            "is_actionable_deadline": True,
+            "is_inferred": False,
+            "confidence": "high",
+        }
+        past = {
+            **future,
+            "original_date_text": "24/06/2025",
+            "normalized_date": "2025-06-24",
+            "surrounding_context": "Payment is due by 24/06/2025.",
+        }
+        ordinary_date = {**future, "date_type": "event_date"}
+
+        reminders = _build_auto_reminder_records(
+            {
+                "is_project_relevant": True,
+                "document_label": "Payment Notice",
+                "important_dates": [ordinary_date, future, past],
+            },
+            "a1",
+            "u1",
+            "2026-06-01T00:00:00Z",
+        )
+
+        self.assertEqual(len(reminders), 1)
+        self.assertEqual(reminders[0]["source_date_index"], 1)
+        self.assertEqual(reminders[0]["offset_type"], "one_day_before")
+        self.assertEqual(reminders[0]["remind_at"], "2026-06-23T03:30:00Z")
+
+    def test_non_project_documents_do_not_create_reminders(self):
+        reminders = _build_auto_reminder_records(
+            {
+                "is_project_relevant": False,
+                "important_dates": [],
+            },
+            "a1",
+            "u1",
+            "2026-06-01T00:00:00Z",
+        )
+        self.assertEqual(reminders, [])
+
+    def test_analysis_saves_and_returns_automatic_reminders(self):
+        deadline = {
+            "date_type": "payment_deadline",
+            "original_date_text": "15/01/2027",
+            "normalized_date": "2027-01-15",
+            "surrounding_context": "Payment is due by 15/01/2027.",
+            "associated_action": "Payment",
+            "is_actionable_deadline": True,
+            "is_inferred": False,
+            "confidence": "high",
+        }
+        analysis = {
+            "state_mismatch": False,
+            "ocr_quality": "high",
+            "is_project_relevant": True,
+            "document_label": "Payment Notice",
+            "document_type": "Government Notice",
+            "important_dates": [deadline],
+        }
+        with (
+            patch(
+                "app.routes.documents.get_settings",
+                return_value=SimpleNamespace(max_upload_bytes=1024, max_upload_mb=1),
+            ),
+            patch("app.routes.documents.extract_and_validate_document"),
+            patch(
+                "app.routes.documents.analyze_document_pipeline",
+                return_value=analysis,
+            ),
+            patch("app.routes.documents.db.analyses.insert"),
+            patch(
+                "app.routes.documents.db.analyses.update_for_user",
+                return_value={"analysis_id": "saved"},
+            ) as update_analysis,
+            patch("app.routes.documents.db.reminders.insert") as insert_reminder,
+        ):
+            result = analyze_document(
+                file=UploadFile(
+                    filename="notice.pdf",
+                    file=BytesIO(b"pdf"),
+                    headers=Headers({"content-type": "application/pdf"}),
+                ),
+                selected_state="Karnataka",
+                language="English",
+                confirm_detected_state="false",
+                current_user={"id": "u1"},
+            )
+
+        reminders = result["analysis"]["auto_created_reminders"]
+        self.assertEqual(len(reminders), 1)
+        self.assertEqual(reminders[0]["offset_type"], "one_day_before")
+        self.assertEqual(reminders[0]["source_date_index"], 0)
+        insert_reminder.assert_called_once_with(reminders[0])
+        self.assertEqual(
+            update_analysis.call_args.args[2]["auto_created_reminders"], reminders
+        )
+
+
 class ReminderUpdateTests(unittest.TestCase):
     existing = {
         "id": "r1",
@@ -161,6 +276,15 @@ class ReminderUpdateTests(unittest.TestCase):
         "analysis_id": "a1",
         "source_date_index": 0,
     }
+
+    def setUp(self):
+        # The fixture dates are in mid-2026; pin "now" before them.
+        clock = patch(
+            "app.routes.reminders._utc_now",
+            return_value=datetime(2026, 6, 1, tzinfo=timezone.utc),
+        )
+        clock.start()
+        self.addCleanup(clock.stop)
 
     def _update(self, **fields):
         with patch(
@@ -184,6 +308,57 @@ class ReminderUpdateTests(unittest.TestCase):
     def test_new_time_is_notified_again(self):
         save = self._update(offset_type="same_day")
         self.assertIsNone(save.call_args.args[2]["notified_at"])
+
+    def test_custom_reminder_without_new_datetime_keeps_existing_time(self):
+        existing = {**self.existing, "offset_type": "custom"}
+        with (
+            patch(
+                "app.routes.reminders.db.reminders.find_by_id_for_user",
+                return_value=existing,
+            ),
+            patch("app.routes.reminders.db.reminders.update_for_user") as save,
+        ):
+            update_reminder(
+                "r1", UpdateReminderRequest(), current_user={"id": "u1"}
+            )
+        self.assertEqual(save.call_args.args[2]["remind_at"], existing["remind_at"])
+
+
+class ReminderCreateValidationTests(unittest.TestCase):
+    def test_invalid_offset_and_missing_custom_datetime_are_rejected(self):
+        for offset, custom_datetime in (
+            ("invalid-offset", None),
+            ("custom", None),
+        ):
+            with self.subTest(offset=offset):
+                with self.assertRaises(HTTPException) as raised:
+                    create_reminder(
+                        CreateReminderRequest(
+                            title="Test reminder",
+                            deadline_date="2026-06-24",
+                            offset_type=offset,
+                            custom_datetime=custom_datetime,
+                        ),
+                        current_user={"id": "u1"},
+                    )
+                self.assertEqual(raised.exception.status_code, 400)
+
+
+class ProfileValidationTests(unittest.TestCase):
+    def test_invalid_profile_fields_are_rejected_instead_of_ignored(self):
+        for fields in (
+            {"full_name": " "},
+            {"preferred_state": "Unknown"},
+        ):
+            with self.subTest(fields=fields):
+                with patch("app.routes.users.db.users.update_by_id") as update:
+                    with self.assertRaises(HTTPException) as raised:
+                        update_profile(
+                            UpdateProfileRequest(**fields),
+                            current_user={"id": "u1"},
+                        )
+                self.assertEqual(raised.exception.status_code, 400)
+                update.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -9,12 +9,14 @@ from app.routes.auth import (
     _validate_auth_code,
     login,
     register,
+    resend_verification,
     reset_password,
     verify_email,
 )
 from app.schemas.auth import (
     LoginRequest,
     RegisterRequest,
+    ResendVerificationRequest,
     ResetPasswordRequest,
     VerifyEmailRequest,
 )
@@ -104,6 +106,26 @@ class AuthCodeTests(unittest.TestCase):
                 login(LoginRequest(email=self.email, password="secret"))
         self.assertEqual(raised.exception.status_code, 403)
 
+    def test_verified_user_can_log_in(self):
+        user = {
+            "id": "user-1",
+            "full_name": "Citizen User",
+            "email": self.email,
+            "password_hash": "stored-hash",
+            "is_verified": True,
+            "created_at": "2026-06-24T11:00:00Z",
+        }
+        with (
+            patch("app.routes.auth._recent_login_failures", return_value=[]),
+            patch("app.routes.auth.db.users.find_by_email", return_value=user),
+            patch("app.routes.auth.verify_secret", return_value=True),
+            patch("app.routes.auth.sign_jwt", return_value="session-token"),
+        ):
+            result = login(LoginRequest(email=self.email, password="secret"))
+
+        self.assertEqual(result["token"], "session-token")
+        self.assertTrue(result["user"]["is_verified"])
+
     def test_registration_creates_unverified_user_without_login_token(self):
         payload = RegisterRequest(
             full_name="Citizen User",
@@ -148,6 +170,45 @@ class AuthCodeTests(unittest.TestCase):
         self.assertEqual(result["token"], "session-token")
         self.assertTrue(result["user"]["is_verified"])
         delete_code.assert_called_once_with(self.email, "email_verification")
+
+    def test_verification_rejects_invalid_or_expired_code(self):
+        user = {
+            "id": "user-1",
+            "email": self.email,
+            "full_name": "Citizen User",
+            "created_at": "2026-06-24T11:00:00Z",
+            "is_verified": False,
+        }
+        payload = VerifyEmailRequest(email=self.email, verification_code=self.code)
+        with (
+            patch("app.routes.auth.db.users.find_by_email", return_value=user),
+            patch("app.routes.auth._validate_auth_code", return_value=False),
+            patch("app.routes.auth.db.users.update_by_id") as update_user,
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                verify_email(payload)
+
+        self.assertEqual(raised.exception.status_code, 400)
+        update_user.assert_not_called()
+
+    def test_resend_verification_sends_code_for_unverified_user(self):
+        user = {
+            "id": "user-1",
+            "email": self.email,
+            "full_name": "Citizen User",
+            "is_verified": False,
+        }
+        payload = ResendVerificationRequest(email=self.email)
+        with (
+            patch("app.routes.auth._require_smtp"),
+            patch("app.routes.auth.db.users.find_by_email", return_value=user),
+            patch("app.routes.auth._is_resend_rate_limited", return_value=False),
+            patch("app.routes.auth._issue_auth_code") as issue_code,
+        ):
+            result = resend_verification(payload)
+
+        issue_code.assert_called_once_with(user, "email_verification")
+        self.assertIn("verification code", result["message"])
 
     def test_password_reset_rejects_invalid_code_without_changing_password(self):
         payload = ResetPasswordRequest(

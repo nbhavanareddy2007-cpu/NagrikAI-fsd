@@ -24,6 +24,11 @@ from app.services.llm_provider import LlmConfigurationError
 from app.services.ocr_service import extract_and_validate_document
 from app.services.security import get_current_user
 from app.services.translation_service import translate_stored_analysis
+from app.utils.date_parser import (
+    compute_remind_at_iso,
+    is_validated_actionable_deadline,
+    resolve_deadline_iso_date,
+)
 
 router = APIRouter(tags=["Documents & Analysis"])
 logger = logging.getLogger("nagrikai.documents")
@@ -51,6 +56,54 @@ def _server_error(exc: Exception, message: str) -> HTTPException:
     # Provider errors can contain request URLs or keys: log them, show a generic message.
     logger.exception("%s", message)
     return HTTPException(status_code=500, detail=message)
+
+
+def _build_auto_reminder_records(
+    analysis: Dict[str, Any],
+    analysis_id: str,
+    user_id: str,
+    now: str,
+) -> List[Dict[str, Any]]:
+    if analysis.get("is_project_relevant") is not True:
+        return []
+
+    document_label = (
+        analysis.get("document_label")
+        or analysis.get("document_type")
+        or "Government Document"
+    )
+    records = []
+    for index, date_item in enumerate(analysis.get("important_dates") or []):
+        if not is_validated_actionable_deadline(date_item):
+            continue
+        deadline_date = resolve_deadline_iso_date(date_item)
+        if not deadline_date:
+            continue
+        remind_at = compute_remind_at_iso(deadline_date, "one_day_before")
+        if remind_at <= now:
+            continue
+
+        records.append(
+            {
+                "id": str(uuid.uuid4()),
+                "user_id": user_id,
+                "analysis_id": analysis_id,
+                "source_date_index": index,
+                "title": f"{document_label}: deadline {deadline_date}",
+                "notes": "",
+                "document_label": document_label,
+                "deadline_date": deadline_date,
+                "remind_at": remind_at,
+                "offset_type": "one_day_before",
+                "timezone": "Asia/Kolkata",
+                "status": "upcoming",
+                "completed_at": None,
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+    return records
+
 
 ALLOWED_MIME_TYPES = {
     "application/pdf",
@@ -139,6 +192,22 @@ def analyze_document(
         }
         # Privacy guarantee: only structured analysis & metadata saved; zero raw file or raw OCR text
         db.analyses.insert(record)
+        auto_created_reminders = _build_auto_reminder_records(
+            analysis, analysis_id, current_user["id"], now
+        )
+        for reminder in auto_created_reminders:
+            db.reminders.insert(reminder)
+        if auto_created_reminders:
+            saved_analysis = db.analyses.update_for_user(
+                analysis_id,
+                current_user["id"],
+                {"auto_created_reminders": auto_created_reminders},
+            )
+            if not saved_analysis:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Analysis was saved, but its automatic reminders could not be recorded.",
+                )
 
     return {
         "analysis": {

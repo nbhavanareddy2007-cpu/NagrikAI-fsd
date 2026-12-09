@@ -4,22 +4,25 @@ import { disableBrowserPush, enableBrowserPush } from '../browserPush.js';
 import { getState, setAuthToken, setState } from '../state.js';
 import { escapeHtml, iconSvg, safeUrl } from '../utils/dom.js';
 import { renderAnalysisResult } from './analysisResult.js';
-import { stopVoiceAssistantSpeech } from './voiceAssistant.js';
+import { allowVoiceAutoPlayAgain, stopVoiceAssistantSpeech } from './voiceAssistant.js';
 
 let analysisRequestInFlight = false;
 let workspaceRefreshInFlight = false;
 let workspaceRefreshQueued = false;
 let portalSearchTimer = null;
 let portalRequestSeq = 0;
+let reminderRequestInFlight = false;
+let translationSeq = 0;
 const DEFAULT_NOTIFICATION_PREFERENCES = {
   in_app: true,
   email: true,
   browser_push: false,
 };
+// No default deadline: "today" + "1 day before" is a time that has already passed.
 let reminderFormDraft = {
   title: '',
   document_label: '',
-  deadline_date: localDateString(),
+  deadline_date: '',
   offset_type: 'one_day_before',
   custom_datetime: '',
   notes: '',
@@ -29,6 +32,22 @@ let reminderFormDraft = {
 function localDateString(date = new Date()) {
   const pad = (n) => String(n).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function reminderDateTimeInput(isoDateTime) {
+  const date = new Date(isoDateTime);
+  if (Number.isNaN(date.getTime())) return '';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map(({ type, value }) => [type, value]));
+  return `${values.year}-${values.month}-${values.day}T${values.hour}:${values.minute}`;
 }
 
 export async function refreshWorkspaceData() {
@@ -79,18 +98,34 @@ export async function loadDirectoryPortals() {
   try {
     const res = await api.listOfficialSources(filter, st.portalQuery);
     if (seq !== portalRequestSeq) return; // a newer search already started; drop this reply
-    setState({ portals: res.sources || [] }, false);
+    setState({ portals: res.sources || [], portalError: '' }, false);
     const grid = document.getElementById('portals-results-grid');
     if (grid) {
-      paintPortalsGrid(grid, res.sources || [], UI_TRANSLATIONS[st.language] || UI_TRANSLATIONS.English);
+      paintPortalsGrid(
+        grid,
+        res.sources || [],
+        UI_TRANSLATIONS[st.language] || UI_TRANSLATIONS.English
+      );
     }
   } catch {
-    if (seq === portalRequestSeq) setState({ portals: [] }, false);
+    if (seq !== portalRequestSeq) return;
+    const t = UI_TRANSLATIONS[st.language] || UI_TRANSLATIONS.English;
+    setState({ portals: [], portalError: t.refreshErrorMsg }, false);
+    const grid = document.getElementById('portals-results-grid');
+    if (grid) paintPortalsGrid(grid, [], t, t.refreshErrorMsg);
   }
 }
 
-function paintPortalsGrid(grid, portals, t) {
+function paintPortalsGrid(grid, portals, t, errorMessage = '') {
   if (!grid) return;
+  if (errorMessage) {
+    grid.innerHTML = `
+      <div role="alert" class="col-span-full rounded-3xl bg-white border border-[#F25438]/30 p-8 text-center text-sm text-[#F25438]">
+        ${escapeHtml(errorMessage)}
+      </div>
+    `;
+    return;
+  }
   if (!portals.length) {
     grid.innerHTML = `
       <div class="col-span-full rounded-3xl bg-white border border-[#152922]/12 p-8 text-center text-sm text-[#4B6159]">
@@ -132,34 +167,26 @@ function paintPortalsGrid(grid, portals, t) {
     .join('');
 }
 
-async function translateRecord(target, nextLang, targetKey) {
-  if (!target || !target.analysis_id || target.language === nextLang) return;
-  const st = getState();
-  const t = UI_TRANSLATIONS[st.language] || UI_TRANSLATIONS.English;
-  setState({ translatingResult: true });
-  try {
-    const res = await api.translateAnalysis(target.analysis_id, nextLang);
-    const merged = {
-      ...res.analysis,
-      auto_created_reminders: target.auto_created_reminders,
-    };
-    const nextAnalyses = (getState().analyses || []).map((a) =>
-      a.analysis_id === merged.analysis_id ? merged : a
-    );
-    setState({
-      [targetKey]: merged,
-      analyses: nextAnalyses,
-      translatingResult: false,
-    });
-  } catch (err) {
-    setState({
-      translatingResult: false,
-      analyzeError: err.message || t.errorGeneric,
-    });
-  }
+function needsTranslation(target, nextLang) {
+  return Boolean(target && target.analysis_id && target.language !== nextLang);
+}
+
+async function translateRecord(target, nextLang, targetKey, seq) {
+  const res = await api.translateAnalysis(target.analysis_id, nextLang);
+  if (seq !== translationSeq) return; // the user picked another language meanwhile
+  const merged = {
+    ...res.analysis,
+    auto_created_reminders: target.auto_created_reminders,
+  };
+  const nextAnalyses = (getState().analyses || []).map((a) =>
+    a.analysis_id === merged.analysis_id ? merged : a
+  );
+  setState({ [targetKey]: merged, analyses: nextAnalyses });
 }
 
 async function handleGlobalLanguageSwitch(nextLang, handlers) {
+  // Quick switches overlap; only the latest one may apply its results.
+  const seq = ++translationSeq;
   handlers.onChangeLanguage(nextLang);
   try {
     const res = await api.updateLanguage(nextLang);
@@ -169,16 +196,30 @@ async function handleGlobalLanguageSwitch(nextLang, handlers) {
   } catch {
     // keep client preference active even on transient network blip
   }
+  if (seq !== translationSeq) return;
 
   const st = getState();
   const jobs = [];
-  if (st.activeAnalysis && st.activeAnalysis.analysis_id && !st.activeAnalysis.state_mismatch) {
-    jobs.push(translateRecord(st.activeAnalysis, nextLang, 'activeAnalysis'));
+  if (!st.activeAnalysis?.state_mismatch && needsTranslation(st.activeAnalysis, nextLang)) {
+    jobs.push(translateRecord(st.activeAnalysis, nextLang, 'activeAnalysis', seq));
   }
-  if (st.historyViewing && st.historyViewing.analysis_id) {
-    jobs.push(translateRecord(st.historyViewing, nextLang, 'historyViewing'));
+  if (needsTranslation(st.historyViewing, nextLang)) {
+    jobs.push(translateRecord(st.historyViewing, nextLang, 'historyViewing', seq));
   }
-  await Promise.all(jobs);
+  // Also clears a spinner left by an older switch whose result is now ignored.
+  if (st.translatingResult !== jobs.length > 0) {
+    setState({ translatingResult: jobs.length > 0 });
+  }
+  if (!jobs.length) return;
+
+  const results = await Promise.allSettled(jobs);
+  if (seq !== translationSeq) return;
+  const failed = results.find((r) => r.status === 'rejected');
+  const t = UI_TRANSLATIONS[getState().language] || UI_TRANSLATIONS.English;
+  setState({
+    translatingResult: false,
+    ...(failed ? { analyzeError: failed.reason?.message || t.errorGeneric } : {}),
+  });
 }
 
 function handleFileChosen(file) {
@@ -260,6 +301,8 @@ async function runDocumentAnalysis(confirmDetectedState = false, overrideState =
       throw new Error(t.errorGeneric);
     }
     const analysis = res.analysis;
+    // Every new result is read aloud, even one that reuses a key (unsaved results have no id).
+    allowVoiceAutoPlayAgain();
     setState({
       currentStageIdx: 7,
       analyzing: false,
@@ -847,6 +890,7 @@ function renderTabBody(st, t, user, upcomingReminders, completedReminders) {
                   type="date"
                   name="deadline_date"
                   required
+                  ${st.editingReminderId ? '' : `min="${localDateString()}"`}
                   value="${escapeHtml(reminderFormDraft.deadline_date)}"
                   class="w-full rounded-xl border border-[#152922]/20 bg-[#FBF6E6] px-3.5 py-2 text-sm font-mono-tabular"
                 />
@@ -1484,6 +1528,7 @@ function wireTabEvents(container, st, t, user, handlers) {
     if (resultSlot && st.activeAnalysis && !st.analyzing) {
       renderAnalysisResult(resultSlot, {
         analysis: st.activeAnalysis,
+        reminders: st.reminders,
         translating: st.translatingResult,
         autoPlayVoice: st.autoPlayVoice,
         onLanguageSwitch: (nextLang) => handleGlobalLanguageSwitch(nextLang, handlers),
@@ -1514,7 +1559,7 @@ function wireTabEvents(container, st, t, user, handlers) {
       reminderFormDraft = {
         title: '',
         document_label: '',
-        deadline_date: localDateString(),
+        deadline_date: '',
         offset_type: 'one_day_before',
         custom_datetime: '',
         notes: '',
@@ -1547,7 +1592,12 @@ function wireTabEvents(container, st, t, user, handlers) {
 
     container.querySelector('#rem-modal-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const fd = new FormData(e.currentTarget);
+      if (reminderRequestInFlight) return;
+      reminderRequestInFlight = true;
+      const form = e.currentTarget;
+      const submitButton = form.querySelector('button[type="submit"]');
+      if (submitButton) submitButton.disabled = true;
+      const fd = new FormData(form);
       const offsetType = String(fd.get('offset_type') || 'one_day_before');
       const customDt = String(fd.get('custom_datetime') || '');
       try {
@@ -1555,6 +1605,7 @@ function wireTabEvents(container, st, t, user, handlers) {
           await api.updateReminder(st.editingReminderId, {
             title: String(fd.get('title') || '').trim(),
             notes: String(fd.get('notes') || '').trim(),
+            document_label: String(fd.get('document_label') || '').trim(),
             deadline_date: String(fd.get('deadline_date') || ''),
             offset_type: offsetType,
             custom_datetime: offsetType === 'custom' ? customDt : undefined,
@@ -1584,6 +1635,9 @@ function wireTabEvents(container, st, t, user, handlers) {
         await refreshWorkspaceData();
       } catch (err) {
         setState({ remErr: err.message || t.errorGeneric, remMsg: '' });
+      } finally {
+        reminderRequestInFlight = false;
+        if (submitButton?.isConnected) submitButton.disabled = false;
       }
     });
 
@@ -1610,7 +1664,7 @@ function wireTabEvents(container, st, t, user, handlers) {
           document_label: rem.document_label || '',
           deadline_date: String(rem.deadline_date || '').slice(0, 10),
           offset_type: rem.offset_type || 'one_day_before',
-          custom_datetime: '',
+          custom_datetime: reminderDateTimeInput(rem.remind_at),
           notes: rem.notes || '',
         };
         setState({
@@ -1672,6 +1726,7 @@ function wireTabEvents(container, st, t, user, handlers) {
     if (histResultSlot && st.historyViewing) {
       renderAnalysisResult(histResultSlot, {
         analysis: st.historyViewing,
+        reminders: st.reminders,
         translating: st.translatingResult,
         autoPlayVoice: st.historyAutoPlay,
         onLanguageSwitch: (nextLang) => handleGlobalLanguageSwitch(nextLang, handlers),
@@ -1693,7 +1748,10 @@ function wireTabEvents(container, st, t, user, handlers) {
     container.querySelectorAll('[data-hist-listen]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const found = st.analyses.find((a) => a.analysis_id === btn.dataset.histListen);
-        if (found) setState({ historyViewing: found, historyAutoPlay: true });
+        if (found) {
+          allowVoiceAutoPlayAgain(); // an explicit request: play even if heard before
+          setState({ historyViewing: found, historyAutoPlay: true });
+        }
       });
     });
 
@@ -1715,7 +1773,7 @@ function wireTabEvents(container, st, t, user, handlers) {
   if (st.activeTab === 'portals') {
     const grid = container.querySelector('#portals-results-grid');
     if (grid) {
-      paintPortalsGrid(grid, st.portals || [], t);
+      paintPortalsGrid(grid, st.portals || [], t, st.portalError);
     }
 
     container.querySelector('#portals-search-input')?.addEventListener('input', (e) => {

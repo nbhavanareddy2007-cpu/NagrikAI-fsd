@@ -21,7 +21,10 @@ class Settings(BaseSettings):
     host: str = Field(default="0.0.0.0", alias="HOST")
     port: int = Field(default=8000, alias="PORT")
     cors_origins: str = Field(
-        default="http://localhost:5500,http://127.0.0.1:5500,http://localhost:3000",
+        default=(
+            "http://localhost:5500,http://127.0.0.1:5500,http://localhost:3000,"
+            "http://127.0.0.1:5501,http://localhost:5501"
+        ),
         alias="CORS_ORIGINS",
     )
     max_upload_mb: int = Field(default=12, alias="MAX_UPLOAD_MB")

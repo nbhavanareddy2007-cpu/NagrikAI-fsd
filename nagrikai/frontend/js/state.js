@@ -32,7 +32,7 @@ export function getAuthToken() {
 
 const state = {
   // Navigation & Auth
-  view: 'landing', // 'landing' | 'login' | 'signup' | 'reset-password' | 'dashboard'
+  view: 'landing', // 'landing' | 'login' | 'signup' | 'verify-email' | 'reset-password' | 'dashboard'
   language: 'English',
   user: null,
 
@@ -59,6 +59,7 @@ const state = {
   notificationError: '',
   workspaceError: '',
   portals: [],
+  portalError: '',
   systemStatus: null,
 
   // Analyze tab state

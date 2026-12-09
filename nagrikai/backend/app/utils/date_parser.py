@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 from zoneinfo import ZoneInfo
 
-from app.models.domain import ACTIONABLE_DEADLINE_TYPES
+from app.models.domain import ACTIONABLE_DEADLINE_TYPES, REMINDER_OFFSETS
 
 IST_ZONE = ZoneInfo("Asia/Kolkata")
 
@@ -65,7 +65,7 @@ def parse_document_date(value: Any) -> Optional[str]:
     return None
 
 
-def _normalize_quote(value: str) -> str:
+def normalize_quote(value: str) -> str:
     normalized = unicodedata.normalize("NFKC", value).casefold()
     return re.sub(r"\s+", " ", normalized).strip()
 
@@ -96,15 +96,15 @@ def is_validated_actionable_deadline(
     ):
         return False
 
-    context_normalized = _normalize_quote(surrounding_context)
+    context_normalized = normalize_quote(surrounding_context)
     if (
-        _normalize_quote(original_date) not in context_normalized
-        or _normalize_quote(associated_action) not in context_normalized
+        normalize_quote(original_date) not in context_normalized
+        or normalize_quote(associated_action) not in context_normalized
         or not _DEADLINE_CUE_RE.search(surrounding_context)
     ):
         return False
 
-    if document_text is not None and _normalize_quote(surrounding_context) not in _normalize_quote(
+    if document_text is not None and normalize_quote(surrounding_context) not in normalize_quote(
         document_text
     ):
         return False
@@ -128,7 +128,14 @@ def compute_remind_at_iso(
     offset_type: str = "one_day_before",
     custom_datetime: Optional[str] = None,
 ) -> str:
-    if offset_type == "custom" and custom_datetime:
+    if parse_document_date(deadline_date) != deadline_date:
+        raise ValueError("Enter a valid reminder date.")
+    if offset_type not in REMINDER_OFFSETS:
+        raise ValueError("Select a valid reminder timing.")
+
+    if offset_type == "custom":
+        if not custom_datetime or not custom_datetime.strip():
+            raise ValueError("A custom reminder date and time is required.")
         raw = custom_datetime.strip()
         try:
             if raw.endswith("Z"):
@@ -138,14 +145,10 @@ def compute_remind_at_iso(
                 if parsed.tzinfo is None:
                     parsed = parsed.replace(tzinfo=IST_ZONE)
             return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise ValueError("Enter a valid custom reminder date and time.") from exc
 
-    base_date_str = (deadline_date or "")[:10]
-    try:
-        date_obj = datetime.strptime(base_date_str, "%Y-%m-%d")
-    except ValueError:
-        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    date_obj = date.fromisoformat(deadline_date)
 
     ist_morning = datetime(
         date_obj.year, date_obj.month, date_obj.day, 9, 0, 0, tzinfo=IST_ZONE
@@ -156,6 +159,6 @@ def compute_remind_at_iso(
         "three_days_before": 3,
         "seven_days_before": 7,
     }
-    days = offset_days_map.get(offset_type, 0)
+    days = offset_days_map[offset_type]
     target = ist_morning - timedelta(days=days)
     return target.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")

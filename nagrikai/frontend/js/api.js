@@ -2,8 +2,16 @@ import { getApiBaseUrl } from './config.js';
 import { getAuthToken } from './state.js';
 
 function getErrorMessage(path, status, data) {
-  const detail = data.error || data.detail;
-  const message = typeof detail === 'string' ? detail : '';
+  const detail = data && (data.error || data.detail);
+  const message =
+    typeof detail === 'string'
+      ? detail
+      : Array.isArray(detail)
+        ? detail
+            .map((item) => (item && typeof item.msg === 'string' ? item.msg : ''))
+            .filter(Boolean)
+            .join(' ')
+        : '';
 
   if (path === '/api/documents/analyze') {
     const providerError = message.toLowerCase();
@@ -21,7 +29,15 @@ function getErrorMessage(path, status, data) {
     }
   }
 
-  return detail || `Request failed (${status})`;
+  return message || `Request failed (${status})`;
+}
+
+export class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
 }
 
 let onUnauthorized = null;
@@ -60,7 +76,7 @@ async function request(path, options = {}) {
     onUnauthorized();
   }
   if (!response.ok) {
-    throw new Error(getErrorMessage(path, response.status, data));
+    throw new ApiError(getErrorMessage(path, response.status, data), response.status);
   }
   return data;
 }

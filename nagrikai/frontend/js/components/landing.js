@@ -3,20 +3,25 @@ import { getState, setState } from '../state.js';
 import { api } from '../api.js';
 import { escapeHtml, iconSvg, safeUrl } from '../utils/dom.js';
 
+let landingPortalSeq = 0;
+
 export async function loadLandingPortals() {
   const st = getState();
   const filter = st.landingPortalStateFilter;
   const queryState =
     filter === 'Central Government / Not Sure' ? 'Central Government' : filter;
 
+  const seq = ++landingPortalSeq;
   setState({ landingPortalsLoading: true });
   try {
     const res = await api.listOfficialSources(queryState);
+    if (seq !== landingPortalSeq) return; // a newer filter was picked; drop this reply
     setState({
       landingPortals: (res.sources || []).slice(0, 6),
       landingPortalsLoading: false,
     });
   } catch {
+    if (seq !== landingPortalSeq) return;
     setState({ landingPortals: [], landingPortalsLoading: false });
   }
 }

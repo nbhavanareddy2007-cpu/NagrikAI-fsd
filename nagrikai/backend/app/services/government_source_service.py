@@ -139,7 +139,14 @@ def _has_signal(signal: str, lower_text: str) -> bool:
 def detect_authority_scope_from_text(text: str, ai_detected_state: str) -> Dict[str, Any]:
     lower = (text or "").lower()
 
-    central_hits = sum(1 for sig in CENTRAL_SIGNALS if _has_signal(sig, lower))
+    central_matches = [sig for sig in CENTRAL_SIGNALS if _has_signal(sig, lower)]
+    central_hits = len(central_matches)
+
+    # A state word inside a central signal ("bengaluru" in "cpc bengaluru") is
+    # part of the central office's name, not evidence for the state.
+    state_text = lower
+    for sig in central_matches:
+        state_text = _signal_pattern(sig).sub(" ", state_text)
 
     state_scores: Dict[str, int] = {
         "Karnataka": 0,
@@ -150,7 +157,7 @@ def detect_authority_scope_from_text(text: str, ai_detected_state: str) -> Dict[
 
     for state, signals in STATE_SIGNALS.items():
         for sig in signals:
-            if _has_signal(sig, lower):
+            if _has_signal(sig, state_text):
                 state_scores[state] += 1
 
     sorted_states = sorted(state_scores.items(), key=lambda x: x[1], reverse=True)
@@ -160,6 +167,16 @@ def detect_authority_scope_from_text(text: str, ai_detected_state: str) -> Dict[
         return {"isCentral": True, "detectedState": "Central Government"}
 
     if ai_detected_state == "Central Government" and top_score == 0:
+        return {"isCentral": True, "detectedState": "Central Government"}
+
+    # Central offices sit in state cities ("Regional Passport Office, Bengaluru"):
+    # when the AI says Central and the central evidence outweighs the state
+    # evidence, a city name alone must not turn it into a state document.
+    if (
+        ai_detected_state == "Central Government"
+        and central_hits >= 2
+        and central_hits > top_score
+    ):
         return {"isCentral": True, "detectedState": "Central Government"}
 
     if top_score > 0:

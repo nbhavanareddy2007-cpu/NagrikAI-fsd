@@ -19,6 +19,7 @@ export function renderAnalysisResult(
   container,
   {
     analysis,
+    reminders = [],
     translating = false,
     autoPlayVoice = false,
     onLanguageSwitch,
@@ -421,6 +422,14 @@ export function renderAnalysisResult(
                             dt.is_actionable_deadline === true &&
                             ACTIONABLE_DEADLINE_TYPES.has(dt.date_type) &&
                             Boolean(dt.normalized_date);
+                          // Auto-created ones, plus any the user saved (the backend allows one per date).
+                          const hasReminder =
+                            autoReminders.some((reminder) => reminder.source_date_index === idx) ||
+                            (Array.isArray(reminders) ? reminders : []).some(
+                              (reminder) =>
+                                reminder.analysis_id === analysis.analysis_id &&
+                                reminder.source_date_index === idx
+                            );
                           const statusLabel = isActionable
                             ? t.actionableDeadlineLabel
                             : dt.date_type === 'uncertain_date'
@@ -460,7 +469,15 @@ export function renderAnalysisResult(
                           }
                         </div>
                         ${
-                          isActionable
+                          isActionable && hasReminder
+                            ? `<span class="inline-flex items-center gap-1 px-3 py-1.5 rounded-full bg-[#0A5C44]/10 text-[#0A5C44] text-xs font-semibold whitespace-nowrap shrink-0">
+                                ${iconSvg('check-circle', 'w-3.5 h-3.5')}
+                                ${escapeHtml(t.reminderSavedMsg)}
+                              </span>`
+                            : ''
+                        }
+                        ${
+                          isActionable && !hasReminder
                             ? `<button
                                 type="button"
                                 data-remind-idx="${idx}"
@@ -835,7 +852,7 @@ export function renderAnalysisResult(
           custom_datetime: offsetType === 'custom' ? customDt : undefined,
         });
         remSaving = false;
-        remSuccessMsg = t.autoRemindersBannerTitle;
+        remSuccessMsg = t.reminderSavedMsg;
         activeReminderDate = null;
         paint(false);
         if (onReminderCreated) onReminderCreated();

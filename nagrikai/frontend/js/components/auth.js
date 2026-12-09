@@ -1,15 +1,58 @@
 import { SUPPORTED_LANGUAGES, UI_TRANSLATIONS } from '../i18n.js';
 import { getState, setAuthToken, setState } from '../state.js';
-import { api } from '../api.js';
+import { api, ApiError } from '../api.js';
 import { escapeHtml, iconSvg } from '../utils/dom.js';
 
 const EMAIL_REGEX = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
 let authRequestInFlight = false;
 
+/**
+ * The page is rebuilt on every state change (errors, loading, language), which
+ * would wipe what the user typed. Capture the on-screen form before rebuilding...
+ */
+function captureAuthForm(container) {
+  const form = container.querySelector('form[id^="auth-"]');
+  if (!form) return null;
+  const values = {};
+  for (const el of form.elements) {
+    if (el.name && el.tagName === 'INPUT') values[el.name] = el.value;
+  }
+  const active = document.activeElement;
+  return {
+    id: form.id,
+    values,
+    focusedName: active && form.contains(active) && active.name ? active.name : '',
+  };
+}
+
+/** ...and put it back when the same form is shown again. */
+function restoreAuthForm(container, snapshot) {
+  if (!snapshot) return;
+  const form = container.querySelector(`#${snapshot.id}`);
+  if (!form) return; // a different form (e.g. moved on to verification): start fresh
+  for (const [name, value] of Object.entries(snapshot.values)) {
+    const field = form.elements.namedItem(name);
+    if (field && value) field.value = value;
+  }
+  const focused = snapshot.focusedName && form.elements.namedItem(snapshot.focusedName);
+  if (focused && typeof focused.focus === 'function') focused.focus();
+}
+
+function showEmailVerification(email, info) {
+  setState({
+    authLoading: false,
+    authError: '',
+    authInfo: info,
+    authPendingEmail: email,
+    view: 'verify-email',
+  });
+}
+
 export function renderAuthPages(container, handlers) {
   const st = getState();
   const t = UI_TRANSLATIONS[st.language] || UI_TRANSLATIONS.English;
   const mode = st.view; // 'login' | 'signup' | 'reset-password'
+  const typed = captureAuthForm(container);
 
   container.innerHTML = `
     <div class="min-h-screen bg-[#0A5C44] flex flex-col justify-between p-6">
@@ -221,6 +264,7 @@ export function renderAuthPages(container, handlers) {
                   type="email"
                   name="email"
                   required
+                  value="${escapeHtml(st.authPendingEmail)}"
                   class="w-full rounded-xl border border-[#152922]/20 bg-white px-4 py-2.5 text-sm"
                   placeholder="citizen@example.com"
                 />
@@ -377,6 +421,7 @@ export function renderAuthPages(container, handlers) {
       </footer>
     </div>
   `;
+  restoreAuthForm(container, typed);
 
   container.querySelector('#auth-back-home')?.addEventListener('click', () => {
     setState({
@@ -440,23 +485,11 @@ export function renderAuthPages(container, handlers) {
         confirm_password: confirmPassword,
         preferred_language: getState().language,
       });
-      setState({
-        authLoading: false,
-        authError: '',
-        authInfo: res.message || t.authVerifySubtitle,
-        authPendingEmail: email,
-        view: 'verify-email',
-      });
+      showEmailVerification(email, res.message || t.authVerifySubtitle);
     } catch (err) {
       const message = err.message || t.errorGeneric;
       if (/could not deliver the requested authentication email/i.test(message)) {
-        setState({
-          authLoading: false,
-          authError: '',
-          authInfo: message,
-          authPendingEmail: email,
-          view: 'verify-email',
-        });
+        showEmailVerification(email, message);
       } else {
         setState({ authLoading: false, authError: message });
       }
@@ -479,12 +512,18 @@ export function renderAuthPages(container, handlers) {
     authRequestInFlight = true;
     setState({ authLoading: true, authError: '', authInfo: '' });
     try {
-      const res = await api.verifyEmail({
+      await api.verifyEmail({
         email,
         verification_code: verificationCode,
       });
-      setAuthToken(res.token);
-      handlers.onAuthenticated(res.user, res.token);
+      setState({
+        authLoading: false,
+        authError: '',
+        authInfo: t.authVerifySuccessMsg,
+        authPendingEmail: email,
+        authResetRequested: false,
+        view: 'login',
+      });
     } catch (err) {
       setState({ authLoading: false, authError: err.message || t.errorGeneric });
     } finally {
@@ -533,14 +572,8 @@ export function renderAuthPages(container, handlers) {
       handlers.onAuthenticated(res.user, res.token);
     } catch (err) {
       const message = err.message || t.errorGeneric;
-      if (/verify your email/i.test(message)) {
-        setState({
-          authLoading: false,
-          authError: '',
-          authInfo: message,
-          authPendingEmail: email,
-          view: 'verify-email',
-        });
+      if (err instanceof ApiError && err.status === 403) {
+        showEmailVerification(email, message);
       } else {
         setState({ authLoading: false, authError: message });
       }

@@ -19,6 +19,19 @@ from app.utils.date_parser import (
 
 router = APIRouter(prefix="/api/reminders", tags=["Reminders"])
 
+_PAST_REMINDER_MESSAGE = (
+    "That reminder time has already passed. Choose a later deadline or reminder timing."
+)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _is_in_past(remind_at_iso: str) -> bool:
+    remind_at = datetime.fromisoformat(remind_at_iso.replace("Z", "+00:00"))
+    return remind_at <= _utc_now()
+
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_reminder(
@@ -69,13 +82,21 @@ def create_reminder(
 
     valid_offset = (
         payload.offset_type
-        if payload.offset_type in REMINDER_OFFSETS
+        if payload.offset_type is not None
         else "one_day_before"
     )
-    remind_at = compute_remind_at_iso(
-        payload.deadline_date, valid_offset, payload.custom_datetime
-    )
-    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    if valid_offset not in REMINDER_OFFSETS:
+        raise HTTPException(status_code=400, detail="Select a valid reminder timing.")
+    try:
+        remind_at = compute_remind_at_iso(
+            payload.deadline_date, valid_offset, payload.custom_datetime
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    # A past time would fire within seconds; automatic reminders skip these too.
+    if _is_in_past(remind_at):
+        raise HTTPException(status_code=400, detail=_PAST_REMINDER_MESSAGE)
+    now = _utc_now().isoformat().replace("+00:00", "Z")
 
     record = {
         "id": str(uuid.uuid4()),
@@ -117,6 +138,15 @@ def update_reminder(
     if not existing:
         raise HTTPException(status_code=404, detail="Reminder not found.")
 
+    next_title = existing["title"]
+    if payload.title is not None:
+        next_title = payload.title.strip()
+        if len(next_title) < 2:
+            raise HTTPException(status_code=400, detail="Reminder title is required.")
+    next_label = existing.get("document_label") or "Government Document"
+    if payload.document_label is not None and payload.document_label.strip():
+        next_label = payload.document_label.strip()
+
     next_deadline = payload.deadline_date or existing["deadline_date"]
     if parse_document_date(next_deadline) != next_deadline:
         raise HTTPException(status_code=400, detail="Enter a valid reminder date.")
@@ -131,22 +161,38 @@ def update_reminder(
         )
     next_offset = (
         payload.offset_type
-        if payload.offset_type in REMINDER_OFFSETS
+        if payload.offset_type is not None
         else existing["offset_type"]
     )
-    remind_at = compute_remind_at_iso(
-        next_deadline, next_offset, payload.custom_datetime
-    )
+    if next_offset not in REMINDER_OFFSETS:
+        raise HTTPException(status_code=400, detail="Select a valid reminder timing.")
+    if (
+        next_offset == "custom"
+        and not payload.custom_datetime
+        and next_deadline == existing["deadline_date"]
+        and next_offset == existing["offset_type"]
+    ):
+        remind_at = existing["remind_at"]
+    else:
+        try:
+            remind_at = compute_remind_at_iso(
+                next_deadline, next_offset, payload.custom_datetime
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    remind_at_changed = remind_at != existing.get("remind_at")
+    # Only a changed time is checked, so old reminders can still be renamed.
+    if remind_at_changed and _is_in_past(remind_at):
+        raise HTTPException(status_code=400, detail=_PAST_REMINDER_MESSAGE)
     # A new time means a new notification is due.
-    notified_at = (
-        existing.get("notified_at") if remind_at == existing.get("remind_at") else None
-    )
+    notified_at = None if remind_at_changed else existing.get("notified_at")
 
     updated = db.reminders.update_for_user(
         reminder_id,
         current_user["id"],
         {
-            "title": payload.title.strip() if payload.title else existing["title"],
+            "title": next_title,
+            "document_label": next_label,
             "notes": (
                 payload.notes.strip()
                 if payload.notes is not None

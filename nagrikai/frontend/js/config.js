@@ -9,7 +9,7 @@
  * 5. Same-origin ('') when deployed behind a reverse proxy.
  */
 
-const DEFAULT_LOCAL_BACKEND = 'http://localhost:8000';
+const DEFAULT_LOCAL_BACKEND = 'http://127.0.0.1:8000';
 const LOCAL_HOSTS = ['localhost', '127.0.0.1', '0.0.0.0'];
 
 function normalizeUrl(raw) {

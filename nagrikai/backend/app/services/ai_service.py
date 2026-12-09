@@ -19,7 +19,11 @@ from app.services.government_source_service import (
 from app.services.llm_provider import AI_TIMEOUT_SECONDS, LlmProvider, get_llm_provider
 from app.services.ocr_service import OcrExtractionResult
 from app.services.security import mask_sensitive_identifiers
-from app.utils.date_parser import is_validated_actionable_deadline, parse_document_date
+from app.utils.date_parser import (
+    is_validated_actionable_deadline,
+    normalize_quote,
+    parse_document_date,
+)
 
 UNCERTAIN_DATE_EXPLANATIONS = {
     "English": "The date is present, but its meaning or deadline status could not be verified. Please check the source document.",
@@ -525,14 +529,16 @@ def _run_stage6_detailed_analysis(
     dates = []
     if isinstance(raw_dates, list):
         source_text = extracted_text[:24000]
-        source_normalized = re.sub(r"\s+", " ", source_text).casefold()
+        # Same normalization as is_validated_actionable_deadline (incl. NFKC), so a
+        # quote that passes validation is not then judged "ungrounded" and blanked.
+        source_normalized = normalize_quote(source_text)
         for item in raw_dates:
             if not isinstance(item, dict):
                 continue
             original_date = str(
                 item.get("original_date_text") or item.get("date_text") or ""
             ).strip()
-            normalized_date_text = re.sub(r"\s+", " ", original_date).casefold()
+            normalized_date_text = normalize_quote(original_date)
             if not original_date or normalized_date_text not in source_normalized:
                 continue
 
@@ -570,10 +576,11 @@ def _run_stage6_detailed_analysis(
                 date_record["date_type"] = "uncertain_date"
                 date_record["confidence"] = "low"
 
+            context_normalized = normalize_quote(context)
             context_grounded = bool(
                 context
-                and re.sub(r"\s+", " ", context).casefold() in source_normalized
-                and normalized_date_text in re.sub(r"\s+", " ", context).casefold()
+                and context_normalized in source_normalized
+                and normalized_date_text in context_normalized
             )
             if not context_grounded and date_record["date_type"] not in ACTIONABLE_DEADLINE_TYPES:
                 date_record["date_type"] = "uncertain_date"

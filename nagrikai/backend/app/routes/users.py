@@ -69,9 +69,15 @@ def update_profile(
     patch: Dict[str, str] = {
         "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     }
-    if payload.full_name and len(payload.full_name.strip()) >= 2:
+    if payload.full_name is not None:
+        if len(payload.full_name.strip()) < 2:
+            raise HTTPException(
+                status_code=400, detail="Full name must be at least 2 characters long."
+            )
         patch["full_name"] = payload.full_name.strip()
-    if payload.preferred_state and payload.preferred_state in SUPPORTED_STATES:
+    if payload.preferred_state is not None:
+        if payload.preferred_state not in SUPPORTED_STATES:
+            raise HTTPException(status_code=400, detail="Select a supported state.")
         patch["preferred_state"] = payload.preferred_state
 
     updated = db.users.update_by_id(current_user["id"], patch)

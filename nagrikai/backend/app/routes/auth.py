@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
 from fastapi import APIRouter, HTTPException, status
+from pymongo.errors import DuplicateKeyError
 
 from app.config import get_settings
 from app.database import db
@@ -54,6 +55,11 @@ def _recent_login_failures(email: str) -> List[float]:
 def _record_login_failure(email: str) -> None:
     with _login_lock:
         _login_failures.setdefault(email, []).append(time.monotonic())
+
+
+def _clear_login_failures(email: str) -> None:
+    with _login_lock:
+        _login_failures.pop(email, None)
 
 
 def sanitize_user(user: Dict[str, Any]) -> Dict[str, Any]:
@@ -223,7 +229,14 @@ def register(payload: RegisterRequest):
         new_user["id"] = existing["id"]
         db.users.update_by_id(existing["id"], new_user)
     else:
-        db.users.insert(new_user)
+        try:
+            db.users.insert(new_user)
+        except (DuplicateKeyError, ValueError) as exc:
+            # Another signup for this email won the race.
+            raise HTTPException(
+                status_code=409,
+                detail="An account with this email already exists. Please log in.",
+            ) from exc
     try:
         _issue_auth_code(new_user, "email_verification")
     except RuntimeError as exc:
@@ -301,6 +314,8 @@ def login(payload: LoginRequest):
     if not user or not verify_secret(payload.password, user["password_hash"]):
         _record_login_failure(normalized_email)
         raise HTTPException(status_code=401, detail="Invalid email or password.")
+    # The right password ends the failure streak.
+    _clear_login_failures(normalized_email)
     if not user.get("is_verified", True):
         raise HTTPException(
             status_code=403,
@@ -367,4 +382,6 @@ def reset_password(payload: ResetPasswordRequest):
         },
     )
     db.email_verifications.delete(normalized_email, "password_reset")
+    # The lockout message tells users to reset their password, so a reset must lift it.
+    _clear_login_failures(normalized_email)
     return {"message": "Password updated successfully. You can now log in."}

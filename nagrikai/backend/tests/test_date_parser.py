@@ -1,6 +1,7 @@
 import unittest
 
 from app.utils.date_parser import (
+    compute_remind_at_iso,
     is_validated_actionable_deadline,
     parse_document_date,
     resolve_deadline_iso_date,
@@ -19,6 +20,22 @@ class DocumentDateTests(unittest.TestCase):
 
     def test_resolves_month_name_date(self):
         self.assertEqual(parse_document_date("15 June 2026"), "2026-06-15")
+
+    def test_computes_one_day_reminder_in_ist(self):
+        self.assertEqual(
+            compute_remind_at_iso("2026-06-24", "one_day_before"),
+            "2026-06-23T03:30:00Z",
+        )
+
+    def test_rejects_invalid_reminder_inputs(self):
+        with self.assertRaises(ValueError):
+            compute_remind_at_iso("not-a-date", "one_day_before")
+        with self.assertRaises(ValueError):
+            compute_remind_at_iso("2026-06-24", "invalid-offset")
+        with self.assertRaises(ValueError):
+            compute_remind_at_iso("2026-06-24", "custom")
+        with self.assertRaises(ValueError):
+            compute_remind_at_iso("2026-06-24", "custom", "not-a-datetime")
 
 
 class ActionableDeadlineTests(unittest.TestCase):

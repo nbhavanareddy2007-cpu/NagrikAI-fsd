@@ -1,5 +1,5 @@
 import { getState, getAuthToken, setAuthToken, setState, subscribe } from './state.js';
-import { api, setUnauthorizedHandler } from './api.js';
+import { api, ApiError, setUnauthorizedHandler } from './api.js';
 import { disableBrowserPush } from './browserPush.js';
 import { loadLandingPortals, renderLandingPage } from './components/landing.js';
 import { renderAuthPages } from './components/auth.js';
@@ -40,6 +40,7 @@ const handlers = {
 
   onNavigateAuth(mode) {
     cleanupVoiceAssistant();
+    setAuthToken(null);
     setState({
       view: mode,
       authError: '',
@@ -112,9 +113,22 @@ async function restoreSession() {
   if (!token) return;
   try {
     const res = await api.getProfile();
-    if (res && res.user) handlers.onAuthenticated(res.user, token);
-  } catch {
-    setAuthToken(null); // expired or invalid: stay on the landing page
+    if (
+      res &&
+      res.user &&
+      getAuthToken() === token &&
+      getState().view === 'landing'
+    ) {
+      handlers.onAuthenticated(res.user, token);
+    }
+  } catch (err) {
+    // Drop the token only when the server rejects it (401 is also handled globally;
+    // 404 means the account is gone). After a network or server error, keep it so
+    // the next page load can still restore the session.
+    const rejected = err instanceof ApiError && (err.status === 401 || err.status === 404);
+    if (rejected && getAuthToken() === token) {
+      setAuthToken(null);
+    }
   }
 }
 

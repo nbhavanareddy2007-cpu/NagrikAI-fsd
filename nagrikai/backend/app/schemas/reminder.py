@@ -18,6 +18,7 @@ class CreateReminderRequest(BaseModel):
 class UpdateReminderRequest(BaseModel):
     title: Optional[str] = None
     notes: Optional[str] = None
+    document_label: Optional[str] = None
     deadline_date: Optional[str] = None
     offset_type: Optional[str] = None
     custom_datetime: Optional[str] = None

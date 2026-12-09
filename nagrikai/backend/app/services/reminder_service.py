@@ -246,9 +246,11 @@ def start_reminder_scheduler() -> None:
         seconds=30,
         id="nagrikai_due_reminders_job",
         replace_existing=True,
+        # First pass runs right away, but on the scheduler's worker thread: calling it
+        # here would block startup (and the event loop) on slow SMTP sends.
+        next_run_time=datetime.now(timezone.utc),
     )
     _scheduler.start()
-    process_due_reminders()
     logger.info("Started APScheduler reminder service (timezone=Asia/Kolkata).")
 
 
