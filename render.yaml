@@ -10,7 +10,7 @@ services:
     # Not "free": free web services sleep after 15 minutes without traffic (the reminder
     # scheduler then stops) and block outbound SMTP on ports 25/465/587 (sign-up
     # verification codes and reminder emails could not be sent).
-    plan: starter
+    plan: free
     region: singapore
     rootDir: nagrikai/backend
     # Only backend changes, this file and the Python version pin redeploy the backend.
