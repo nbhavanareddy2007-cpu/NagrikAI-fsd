@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import base64
+import io
+import logging
 import json
 import re
-from typing import Any, Dict, List
+import wave
+from typing import Any, Dict, List, Optional
 
 from app.config import get_settings
 from app.models.domain import (
@@ -16,14 +19,27 @@ from app.services.government_source_service import (
     match_official_sources,
     match_related_schemes,
 )
-from app.services.llm_provider import AI_TIMEOUT_SECONDS, LlmProvider, get_llm_provider
+from app.services.llm_provider import (
+    AI_TIMEOUT_SECONDS,
+    AiServiceUnavailable,
+    LlmConfigurationError,
+    is_transient_error,
+    sanitize_error,
+    setup_error,
+    LlmProvider,
+    get_llm_provider,
+    parse_json_object,
+)
 from app.services.ocr_service import OcrExtractionResult
 from app.services.security import mask_sensitive_identifiers
+from app.utils.language_check import is_in_language, language_problems
 from app.utils.date_parser import (
     is_validated_actionable_deadline,
     normalize_quote,
     parse_document_date,
 )
+
+logger = logging.getLogger("nagrikai.ai")
 
 UNCERTAIN_DATE_EXPLANATIONS = {
     "English": "The date is present, but its meaning or deadline status could not be verified. Please check the source document.",
@@ -396,7 +412,7 @@ def _run_stage3_classification(
         user_prompt=user_prompt,
         response_json_schema=_CLASSIFICATION_SCHEMA,
     )
-    parsed = json.loads(raw or "{}")
+    parsed = parse_json_object(raw)
     cls_val = parsed.get("classification")
     classification = cls_val if cls_val in DOCUMENT_CLASSIFICATIONS else "Uncertain / Unreadable"
     conf_val = parsed.get("confidence")
@@ -426,6 +442,25 @@ def _run_stage3_classification(
     }
 
 
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?।])\s+|\n+")
+
+
+def _context_windows(source_text: str, date_text: str) -> List[str]:
+    """Verbatim quotes around each occurrence of the date: its sentence, then with the
+    next, the previous, and both neighbouring sentences. Smallest first."""
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(source_text) if s.strip()]
+    wanted = normalize_quote(date_text)
+    windows: List[str] = []
+    for i, sentence in enumerate(sentences):
+        if wanted not in normalize_quote(sentence):
+            continue
+        for start, end in ((i, i + 1), (i, i + 2), (i - 1, i + 1), (i - 1, i + 2)):
+            window = " ".join(sentences[max(0, start):end])
+            if window not in windows:
+                windows.append(window)
+    return windows
+
+
 def _run_stage6_detailed_analysis(
     *,
     llm: LlmProvider,
@@ -439,6 +474,7 @@ def _run_stage6_detailed_analysis(
     matched_sources: List[Dict[str, Any]],
     official_source_note: str,
     matched_schemes: List[Dict[str, Any]],
+    insist_on_language: bool = False,
 ) -> Dict[str, Any]:
     truncated = extracted_text[:24000]
     verified_sources_payload = [
@@ -476,8 +512,17 @@ def _run_stage6_detailed_analysis(
         "8. Do not invent dates, years, actions, or deadlines. Do not resolve ambiguous numeric date formats. The backend independently validates the date, context quote, action phrase, and explicit deadline wording before any reminder can be created.\n"
         "9. Translate important_dates[i].label and explanation into the target Output Language, but keep original_date_text, surrounding_context, and associated_action verbatim in the source language.\n"
         "10. Write EVERY SINGLE other text field naturally and completely in the requested Output Language (English, Kannada, Malayalam, Telugu, or Tamil).\n"
-        "11. NEVER fabricate or print arbitrary website URLs."
+        "11. NEVER fabricate or print arbitrary website URLs.\n"
+        "12. Keep URLs, rupee amounts, dates, notice/reference/application numbers and section numbers exactly as written in the document; do not translate or transliterate them. Official names may keep their original form, but all explanation around them must be in the Output Language."
     )
+    if insist_on_language:
+        # Second attempt after an answer that was not in the requested language.
+        system_instruction += (
+            f"\n\nIMPORTANT: Your previous answer was not written in {language}. Write summary, purpose, "
+            f"why_received, what_it_means, required_actions, checklist, every explanation and every "
+            f"official_sources_text entry entirely in {language} script. English is not acceptable "
+            "except for names, URLs and numbers."
+        )
 
     user_prompt = (
         f"Output Language (CRITICAL - translate ALL prose, metadata labels, issuing authority/department, detected_state_localized, ocr_confidence_note_localized, explanations, actions, checklists, official_sources_text, official_source_note, related_schemes_text, and disclaimer into this language): {language}\n"
@@ -503,7 +548,7 @@ def _run_stage6_detailed_analysis(
         user_prompt=user_prompt,
         response_json_schema=_DETAILED_SCHEMA,
     )
-    parsed = json.loads(raw or "{}")
+    parsed = parse_json_object(raw)
     fb = LOCALIZED_FALLBACKS.get(language, LOCALIZED_FALLBACKS["English"])
 
     raw_details = parsed.get("important_details")
@@ -568,6 +613,17 @@ def _run_stage6_detailed_analysis(
                 and deadline_type
                 and is_validated_actionable_deadline(validation_candidate, source_text)
             )
+            if requested_actionable and deadline_type and not validated_deadline and action:
+                # The model often quotes too little context (the date's sentence but not the
+                # next one holding the action). Re-take the quote from the document itself
+                # and validate again, with the same strict rules.
+                for window in _context_windows(source_text, original_date):
+                    candidate = {**validation_candidate, "surrounding_context": window}
+                    if is_validated_actionable_deadline(candidate, source_text):
+                        validation_candidate = candidate
+                        context = window
+                        validated_deadline = True
+                        break
             date_record = {
                 **validation_candidate,
                 "is_actionable_deadline": validated_deadline,
@@ -784,7 +840,13 @@ def analyze_document_pipeline(
             "ocr_confidence_note": ocr_confidence_note,
             "confidence": stage3["confidence"],
             "language": language,
-            "short_classification_message": stage3["short_message_localized"] or default_msg,
+            # The model's own message only if it is really in the chosen language.
+            "short_classification_message": (
+                stage3["short_message_localized"]
+                if stage3["short_message_localized"]
+                and is_in_language(stage3["short_message_localized"], language)
+                else default_msg
+            ),
             "summary": "",
             "purpose": "",
             "why_received": "",
@@ -885,7 +947,7 @@ def analyze_document_pipeline(
         else []
     )
 
-    detailed = _run_stage6_detailed_analysis(
+    stage6_args = dict(
         llm=llm,
         extracted_text=ocr.extracted_text,
         classification=stage3,
@@ -898,6 +960,19 @@ def analyze_document_pipeline(
         official_source_note=source_match["note"],
         matched_schemes=related_schemes,
     )
+    detailed = _run_stage6_detailed_analysis(**stage6_args)
+    # The chosen language is not guaranteed: check the text actually returned.
+    problems = language_problems(detailed, language)
+    if problems:
+        logger.warning("Analysis not in %s (%s); asking again.", language, ", ".join(problems))
+        detailed = _run_stage6_detailed_analysis(**stage6_args, insist_on_language=True)
+        problems = language_problems(detailed, language)
+        if problems:
+            raise AiServiceUnavailable(
+                f"The AI did not write the explanation in {language} "
+                f"(fields: {', '.join(problems)}).",
+                code="ai_language_failed",
+            )
 
     localized_matches = []
     for idx, m in enumerate(source_match["matches"]):
@@ -1023,6 +1098,60 @@ def answer_document_question(
     )
 
 
+MAX_TTS_CHARS = 600
+
+
+def _tts_models(settings: Any) -> List[str]:
+    """GEMINI_TTS_MODEL first, then GEMINI_TTS_FALLBACK_MODELS (used when it is over
+    quota, overloaded or unavailable)."""
+    names = [settings.gemini_tts_model, *str(getattr(settings, "gemini_tts_fallback_models", "") or "").split(",")]
+    models: List[str] = []
+    for name in (n.strip() for n in names):
+        if name and name not in models:
+            models.append(name)
+    return models if settings.gemini_tts_model.strip() else []
+
+
+def _inline_audio(response: Any) -> Optional[Dict[str, Any]]:
+    """The reply's audio as playable WAV (base64), or None when it carries no audio."""
+    candidates = getattr(response, "candidates", None) or []
+    parts = getattr(getattr(candidates[0], "content", None), "parts", None) or [] if candidates else []
+    inline = getattr(parts[0], "inline_data", None) if parts else None
+    if not inline or not getattr(inline, "data", None):
+        return None
+    raw_data = inline.data
+    if not isinstance(raw_data, (bytes, bytearray)):
+        raw_data = base64.b64decode(str(raw_data))
+    mime_type = getattr(inline, "mime_type", None) or "audio/wav"
+    # Gemini returns raw 16-bit PCM ("audio/L16;codec=pcm;rate=24000"), which no
+    # browser can play: wrap it in a WAV header.
+    if mime_type.lower().startswith(("audio/l16", "audio/pcm")):
+        raw_data = _pcm_to_wav(bytes(raw_data), mime_type)
+        mime_type = "audio/wav"
+    duration = None
+    if mime_type == "audio/wav":
+        with wave.open(io.BytesIO(raw_data)) as wav_file:
+            duration = round(wav_file.getnframes() / max(1, wav_file.getframerate()), 2)
+    return {
+        "audioBase64": base64.b64encode(raw_data).decode("ascii"),
+        "mimeType": mime_type,
+        "durationSeconds": duration,
+    }
+
+
+def _pcm_to_wav(pcm: bytes, mime_type: str) -> bytes:
+    """Mono signed 16-bit little-endian PCM to WAV; the sample rate comes from the
+    mime type (e.g. "audio/L16;codec=pcm;rate=24000"), 24 kHz if absent."""
+    match = re.search(r"rate=(\d+)", mime_type)
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(int(match.group(1)) if match else 24000)
+        wav.writeframes(pcm)
+    return buffer.getvalue()
+
+
 def generate_server_speech_audio(text: str, language: str) -> Dict[str, str]:
     """
     Modular server-side TTS hook.
@@ -1039,10 +1168,18 @@ def generate_server_speech_audio(text: str, language: str) -> Dict[str, str]:
 
     if provider == "gemini_tts":
         api_key = settings.gemini_api_key.strip()
-        tts_model = settings.gemini_tts_model.strip()
-        if not api_key or not tts_model:
-            raise RuntimeError(
+        models = _tts_models(settings)
+        if not api_key or not models:
+            raise LlmConfigurationError(
                 "GEMINI_API_KEY and GEMINI_TTS_MODEL must be configured when TTS_PROVIDER=gemini_tts."
+            )
+        clean = " ".join(text.split())
+        # Gemini returns at most about a minute of audio per request and silently cuts
+        # the rest, so callers send sentence-sized pieces (the frontend sends ~250 chars).
+        if len(clean) > MAX_TTS_CHARS:
+            raise ValueError(
+                f"Text for one voice request is limited to {MAX_TTS_CHARS} characters; "
+                "send the explanation in shorter pieces."
             )
         from google import genai
         from google.genai import types
@@ -1051,34 +1188,37 @@ def generate_server_speech_audio(text: str, language: str) -> Dict[str, str]:
             api_key=api_key,
             http_options=types.HttpOptions(timeout=AI_TIMEOUT_SECONDS * 1000),
         )
-        trimmed = text.strip()[:2200]
-        prompt_text = f"Read the following citizen explanation clearly and calmly in {language}: {trimmed}"
-        response = client.models.generate_content(
-            model=tts_model,
-            contents=prompt_text,
-            config=types.GenerateContentConfig(
-                response_modalities=["AUDIO"],
-                speech_config=types.SpeechConfig(
-                    voice_config=types.VoiceConfig(
-                        prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Kore")
-                    )
-                ),
+        prompt_text = f"Read the following citizen explanation clearly and calmly in {language}: {clean}"
+        config = types.GenerateContentConfig(
+            response_modalities=["AUDIO"],
+            speech_config=types.SpeechConfig(
+                voice_config=types.VoiceConfig(
+                    prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name="Kore")
+                )
             ),
         )
-        candidates = getattr(response, "candidates", None) or []
-        parts = getattr(getattr(candidates[0], "content", None), "parts", None) or [] if candidates else []
-        inline = getattr(parts[0], "inline_data", None) if parts else None
-        if inline and getattr(inline, "data", None):
-            raw_data = inline.data
-            b64 = (
-                base64.b64encode(raw_data).decode("ascii")
-                if isinstance(raw_data, (bytes, bytearray))
-                else str(raw_data)
-            )
-            return {
-                "audioBase64": b64,
-                "mimeType": getattr(inline, "mime_type", None) or "audio/wav",
-            }
-        raise RuntimeError("Server-side TTS did not return audio data.")
+        last_problem, last_code = "no audio", "ai_busy"
+        for model in models:
+            for _attempt in range(2):  # an occasional reply carries no audio; one retry fixes it
+                try:
+                    response = client.models.generate_content(
+                        model=model, contents=prompt_text, config=config
+                    )
+                except Exception as exc:
+                    problem = setup_error("Gemini", "GEMINI_API_KEY", model, exc)
+                    if problem is not None and problem.code != "ai_model_unavailable":
+                        raise problem from exc
+                    if problem is None and not is_transient_error(exc):
+                        raise RuntimeError(f"Gemini TTS error ({model}): {sanitize_error(exc)}") from exc
+                    # Over quota, overloaded or unavailable: the next voice model may work.
+                    last_problem = f"{model}: {sanitize_error(exc)}"
+                    last_code = "ai_quota_exceeded" if re.search(r"429|RESOURCE_EXHAUSTED|quota", str(exc)) else "ai_busy"
+                    logger.warning("Gemini TTS problem, trying the next voice model: %s", last_problem)
+                    break
+                audio = _inline_audio(response)
+                if audio is not None:
+                    return audio
+                last_problem = f"{model}: reply contained no audio"
+        raise AiServiceUnavailable(f"Voice generation failed: {last_problem}", code=last_code)
 
     raise RuntimeError(f"Unsupported TTS_PROVIDER='{provider}'.")

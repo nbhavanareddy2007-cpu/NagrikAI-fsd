@@ -11,7 +11,7 @@ from pymongo import ASCENDING, DESCENDING, MongoClient
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError, PyMongoError
 
-from app.config import get_settings
+from app.config import DEFAULT_DB_NAME, get_settings
 
 logger = logging.getLogger("nagrikai.database")
 
@@ -72,51 +72,79 @@ def _write_local_store(data: Dict[str, List[Dict[str, Any]]]) -> None:
         os.replace(tmp_file, _LOCAL_STORE_FILE)
 
 
+_INDEXES = [
+    ("users", [("email", ASCENDING)], True),
+    ("users", [("id", ASCENDING)], True),
+    ("email_verifications", [("email", ASCENDING), ("purpose", ASCENDING)], False),
+    ("document_analyses", [("user_id", ASCENDING), ("created_at", DESCENDING)], False),
+    ("document_analyses", [("analysis_id", ASCENDING)], True),
+    ("reminders", [("user_id", ASCENDING), ("remind_at", ASCENDING)], False),
+    # The scheduler's due-reminder query.
+    ("reminders", [("status", ASCENDING), ("notified_at", ASCENDING), ("remind_at", ASCENDING)], False),
+    ("notification_logs", [("reminder_id", ASCENDING), ("scheduled_for", ASCENDING)], True),
+    ("notification_logs", [("user_id", ASCENDING), ("sent_at", DESCENDING)], False),
+    (
+        "notifications",
+        [("user_id", ASCENDING), ("reminder_id", ASCENDING), ("scheduled_for", ASCENDING)],
+        True,
+    ),
+    ("notifications", [("user_id", ASCENDING), ("created_at", DESCENDING)], False),
+    ("official_sources", [("id", ASCENDING)], True),
+    ("government_schemes", [("id", ASCENDING)], True),
+]
+
+
+def _ensure_indexes(db_conn: Database) -> None:
+    """Create indexes one by one. Creating an existing index is a no-op; a failure
+    (e.g. old duplicate data blocking a unique index) is logged and must not throw
+    away a working connection, which would push local runs onto the file store."""
+    for collection, keys, unique in _INDEXES:
+        try:
+            db_conn[collection].create_index(keys, unique=unique)
+        except PyMongoError as exc:
+            logger.error(
+                "Could not create index %s on %s (unique=%s): %s",
+                keys, collection, unique, exc,
+            )
+
+
+def _check_database_name(client: MongoClient, db_name: str) -> None:
+    """Refuse a name that differs from an existing database only in case
+    ("nagrikai_fsd" vs "NagrikAI_fsd"): MongoDB treats it as another database and
+    Atlas rejects writes to it, so users would silently "disappear"."""
+    try:
+        existing = client.list_database_names()
+    except PyMongoError as exc:  # the Atlas user may lack listDatabases; skip the check
+        logger.info("Could not list databases to check MONGODB_DB_NAME: %s", exc)
+        return
+    if db_name in existing:
+        return
+    same_but_case = [name for name in existing if name.lower() == db_name.lower()]
+    if same_but_case:
+        raise RuntimeError(
+            f"MONGODB_DB_NAME='{db_name}' differs only in letter case from the existing "
+            f"database '{same_but_case[0]}'. Use the exact existing name."
+        )
+
+
 def init_database() -> None:
     """
-    Connect to MongoDB Atlas development database (`nagrikai_dev` by default),
+    Connect to the MongoDB Atlas database (MONGODB_DB_NAME, shared by local and deployed backends),
     create collection indexes (preserving `email_verifications` intact),
     and seed verified government datasets if collections are empty.
     """
     global _mongo_client, _mongo_db, _database_mode
     settings = get_settings()
     uri = settings.mongodb_uri.strip()
-    db_name = settings.mongodb_db_name.strip() or "nagrikai_dev"
+    db_name = settings.mongodb_db_name.strip() or DEFAULT_DB_NAME
 
     if uri and "<username>" not in uri and "<cluster>" not in uri:
         try:
             client = MongoClient(uri, serverSelectionTimeoutMS=5000)
             client.admin.command("ping")
+            _check_database_name(client, db_name)
             db_conn = client[db_name]
-
-            # Preserve all 7 collections including email_verifications
-            db_conn["users"].create_index([("email", ASCENDING)], unique=True)
-            db_conn["users"].create_index([("id", ASCENDING)], unique=True)
-            db_conn["email_verifications"].create_index(
-                [("email", ASCENDING), ("purpose", ASCENDING)]
-            )
-            db_conn["document_analyses"].create_index(
-                [("user_id", ASCENDING), ("created_at", DESCENDING)]
-            )
-            db_conn["document_analyses"].create_index(
-                [("analysis_id", ASCENDING)], unique=True
-            )
-            db_conn["reminders"].create_index(
-                [("user_id", ASCENDING), ("remind_at", ASCENDING)]
-            )
-            db_conn["notification_logs"].create_index(
-                [("reminder_id", ASCENDING), ("scheduled_for", ASCENDING)], unique=True
-            )
-            db_conn["notifications"].create_index(
-                [
-                    ("user_id", ASCENDING),
-                    ("reminder_id", ASCENDING),
-                    ("scheduled_for", ASCENDING),
-                ],
-                unique=True,
-            )
-            db_conn["official_sources"].create_index([("id", ASCENDING)], unique=True)
-            db_conn["government_schemes"].create_index([("id", ASCENDING)], unique=True)
+            _ensure_indexes(db_conn)
 
             if db_conn["official_sources"].count_documents({}) == 0:
                 sources = _load_json_dataset("official_sources.json")
@@ -131,7 +159,14 @@ def init_database() -> None:
             _mongo_client = client
             _mongo_db = db_conn
             _database_mode = "mongodb_atlas"
-            logger.info("Connected to MongoDB Atlas database '%s'.", db_name)
+            users = db_conn["users"].estimated_document_count()
+            logger.info("Connected to MongoDB Atlas database '%s' (%d users).", db_name, users)
+            if users == 0:
+                logger.warning(
+                    "Database '%s' has no users. If accounts should already exist, check "
+                    "that MONGODB_URI and MONGODB_DB_NAME point at the shared database.",
+                    db_name,
+                )
             return
         except PyMongoError as exc:
             if settings.is_production:
@@ -170,7 +205,7 @@ def get_database_mode() -> str:
 
 def get_database_name() -> str:
     settings = get_settings()
-    return settings.mongodb_db_name.strip() or "nagrikai_dev"
+    return settings.mongodb_db_name.strip() or DEFAULT_DB_NAME
 
 
 class _UsersRepo:
@@ -501,6 +536,49 @@ class _RemindersRepo:
             and not r.get("notified_at")
         ]
 
+    def claim(self, reminder_id: str, owner: str, now_iso: str, until_iso: str) -> bool:
+        """
+        Atomically take the reminder for processing until `until_iso`. Only one
+        scheduler can hold it, so two backend instances (e.g. old and new during a
+        deploy) never deliver the same reminder twice. An expired claim (crashed
+        process) can be taken over.
+        """
+        free = {"$or": [{"claim_until": None}, {"claim_until": {"$lte": now_iso}}]}
+        if _mongo_db is not None:
+            result = _mongo_db["reminders"].update_one(
+                {"id": reminder_id, **free},
+                {"$set": {"claim_owner": owner, "claim_until": until_iso}},
+            )
+            return result.modified_count == 1
+        with _lock:
+            store = _read_local_store()
+            for r in store["reminders"]:
+                if r.get("id") == reminder_id:
+                    held_until = r.get("claim_until")
+                    if held_until and held_until > now_iso:
+                        return False
+                    r["claim_owner"] = owner
+                    r["claim_until"] = until_iso
+                    _write_local_store(store)
+                    return True
+        return False
+
+    def release(self, reminder_id: str, owner: str) -> None:
+        if _mongo_db is not None:
+            _mongo_db["reminders"].update_one(
+                {"id": reminder_id, "claim_owner": owner},
+                {"$set": {"claim_owner": None, "claim_until": None}},
+            )
+            return
+        with _lock:
+            store = _read_local_store()
+            for r in store["reminders"]:
+                if r.get("id") == reminder_id and r.get("claim_owner") == owner:
+                    r["claim_owner"] = None
+                    r["claim_until"] = None
+                    _write_local_store(store)
+                    return
+
     def find_by_id_for_user(
         self, reminder_id: str, user_id: str
     ) -> Optional[Dict[str, Any]]:
@@ -678,6 +756,24 @@ class _NotificationLogsRepo:
                 store["notification_logs"].append(dict(log))
                 _write_local_store(store)
 
+    def channels_by_reminder(self, user_id: str) -> Dict[str, Dict[str, Any]]:
+        """Per-channel delivery results of the user's reminders, keyed by
+        "<reminder_id>|<scheduled_for>" so a rescheduled reminder starts fresh."""
+        if _mongo_db is not None:
+            logs = _mongo_db["notification_logs"].find(
+                {"user_id": user_id},
+                {"_id": 0, "reminder_id": 1, "scheduled_for": 1, "channels": 1},
+            )
+        else:
+            logs = [n for n in _read_local_store()["notification_logs"] if n.get("user_id") == user_id]
+        return {
+            f"{log.get('reminder_id')}|{log.get('scheduled_for')}": {
+                name: {"status": result.get("status"), "updated_at": result.get("updated_at")}
+                for name, result in (log.get("channels") or {}).items()
+            }
+            for log in logs
+        }
+
     def list_by_user(self, user_id: str) -> List[Dict[str, Any]]:
         if _mongo_db is not None:
             return list(
@@ -724,6 +820,19 @@ class _NotificationsRepo:
         items = [n for n in store["notifications"] if n.get("user_id") == user_id]
         items.sort(key=lambda x: x.get("created_at", ""), reverse=True)
         return items[:50]
+
+    def count_unread(self, user_id: str) -> int:
+        """All unread notifications of the user, not just the page that is listed."""
+        if _mongo_db is not None:
+            return _mongo_db["notifications"].count_documents(
+                {"user_id": user_id, "read_at": None}
+            )
+        store = _read_local_store()
+        return sum(
+            1
+            for n in store["notifications"]
+            if n.get("user_id") == user_id and not n.get("read_at")
+        )
 
     def mark_read_for_user(
         self, notification_id: str, user_id: str, read_at: str

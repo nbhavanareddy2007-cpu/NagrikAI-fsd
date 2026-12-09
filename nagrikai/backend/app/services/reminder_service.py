@@ -17,6 +17,9 @@ logger = logging.getLogger("nagrikai.scheduler")
 
 _scheduler: Optional[AsyncIOScheduler] = None
 _process_lock = threading.Lock()
+# Identifies this process when claiming reminders, so parallel instances don't both deliver.
+_INSTANCE_ID = uuid.uuid4().hex
+_CLAIM_SECONDS = 300  # longer than one reminder's slowest delivery (SMTP + push timeouts)
 _RETRY_DELAY = timedelta(minutes=5)
 _MAX_ATTEMPTS = 3
 _CHANNELS = ("in_app", "email", "browser_push")
@@ -64,6 +67,30 @@ def _channel_needs_attempt(channel: Dict[str, Any], now: datetime) -> bool:
     return now - updated_at >= _RETRY_DELAY
 
 
+def channel_choices(reminder: Dict[str, Any], user: Dict[str, Any]) -> Dict[str, bool]:
+    """Channels chosen on the reminder itself; channels it does not mention follow the
+    user's notification preferences (as for reminders created before per-reminder choice)."""
+    preferences = user.get("notification_preferences") or {}
+    chosen = reminder.get("channels") if isinstance(reminder.get("channels"), dict) else {}
+    return {
+        name: bool(
+            chosen[name]
+            if name in chosen
+            else preferences.get(name, DEFAULT_NOTIFICATION_PREFERENCES[name])
+        )
+        for name in _CHANNELS
+    }
+
+
+def notification_message(reminder: Dict[str, Any]) -> str:
+    label = (reminder.get("document_label") or "Document").strip()
+    parts = [f"{label}: deadline {reminder.get('deadline_date')}."]
+    notes = (reminder.get("notes") or "").strip()
+    if notes:
+        parts.append(notes)
+    return " ".join(parts)
+
+
 def process_due_reminders() -> None:
     if not _process_lock.acquire(blocking=False):
         return
@@ -74,13 +101,21 @@ def process_due_reminders() -> None:
         for rem in due_reminders:
             rem_id = rem["id"]
             remind_at = rem["remind_at"]
+            claim_now = datetime.now(timezone.utc)
+            if not db.reminders.claim(
+                rem_id,
+                _INSTANCE_ID,
+                claim_now.isoformat().replace("+00:00", "Z"),
+                (claim_now + timedelta(seconds=_CLAIM_SECONDS)).isoformat().replace("+00:00", "Z"),
+            ):
+                continue  # another backend instance is delivering this reminder
             try:
                 user = db.users.find_by_id(rem["user_id"])
                 if not user:
                     continue
 
                 log = db.notification_logs.find_by_reminder(rem_id, remind_at) or {}
-                preferences = user.get("notification_preferences") or {}
+                preferences = channel_choices(rem, user)
                 now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
                 log_data = {
                     "id": log.get("id") or str(uuid.uuid4()),
@@ -123,6 +158,7 @@ def process_due_reminders() -> None:
                                 "scheduled_for": remind_at,
                                 "notification_type": "reminder_due",
                                 "title": rem["title"],
+                                "message": notification_message(rem),
                                 "deadline_date": rem["deadline_date"],
                                 "created_at": now,
                                 "read_at": None,
@@ -132,7 +168,7 @@ def process_due_reminders() -> None:
                         note = "Created in-app reminder notification."
                     else:
                         status = "disabled_by_preferences"
-                        note = "In-app notifications are disabled for this account."
+                        note = "In-app notification is turned off for this reminder."
                     db.notification_logs.update_channel(
                         log_data,
                         "in_app",
@@ -166,7 +202,7 @@ def process_due_reminders() -> None:
                     else:
                         result = {
                             "status": "disabled_by_preferences",
-                            "note": "Email notifications are disabled for this account.",
+                            "note": "Email is turned off for this reminder.",
                         }
                     db.notification_logs.update_channel(
                         log_data,
@@ -201,7 +237,7 @@ def process_due_reminders() -> None:
                     else:
                         push_result = {
                             "status": "disabled_by_preferences",
-                            "note": "Browser push is disabled for this account.",
+                            "note": "Browser push is turned off for this reminder.",
                             "sent_endpoints": [],
                         }
                     db.notification_logs.update_channel(
@@ -229,6 +265,8 @@ def process_due_reminders() -> None:
                     rem_id,
                     exc,
                 )
+            finally:
+                db.reminders.release(rem_id, _INSTANCE_ID)
     except Exception as exc:
         logger.warning("APScheduler error processing due reminders: %s", exc)
     finally:

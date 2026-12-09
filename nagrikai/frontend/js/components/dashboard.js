@@ -1,10 +1,16 @@
 import { SUPPORTED_LANGUAGES, SUPPORTED_STATES, UI_TRANSLATIONS } from '../i18n.js';
-import { api } from '../api.js';
+import { api, ApiError } from '../api.js';
 import { disableBrowserPush, enableBrowserPush } from '../browserPush.js';
 import { getState, setAuthToken, setState } from '../state.js';
 import { escapeHtml, iconSvg, safeUrl } from '../utils/dom.js';
 import { renderAnalysisResult } from './analysisResult.js';
-import { allowVoiceAutoPlayAgain, stopVoiceAssistantSpeech } from './voiceAssistant.js';
+import { readChannelChoices, renderChannelChoices } from './reminderChannels.js';
+import {
+  allowVoiceAutoPlayAgain,
+  prepareVoiceForLanguageSwitch,
+  settleVoiceLanguageSwitch,
+  stopVoiceAssistantSpeech,
+} from './voiceAssistant.js';
 
 let analysisRequestInFlight = false;
 let workspaceRefreshInFlight = false;
@@ -13,6 +19,59 @@ let portalSearchTimer = null;
 let portalRequestSeq = 0;
 let reminderRequestInFlight = false;
 let translationSeq = 0;
+// Password of the selected PDF: memory only, sent with each analysis of that file
+// (including a state-mismatch re-run) and forgotten when the file changes.
+let pdfPassword = '';
+let pdfPasswordDraft = '';
+const SUPPORTED_MIME_TYPES = ['application/pdf', 'image/jpeg', 'image/jpg', 'image/png'];
+// Backend error codes with a translated message of their own.
+const ANALYZE_ERROR_MESSAGE_KEYS = {
+  pdf_damaged: 'pdfDamagedErr',
+  file_damaged: 'fileDamagedErr',
+  pdf_xfa_form: 'pdfXfaErr',
+  ai_busy: 'aiBusyErr',
+  ai_quota_exceeded: 'aiQuotaErr',
+  ai_key_invalid: 'aiKeyInvalidErr',
+  ai_permission_denied: 'aiPermissionErr',
+  ai_model_unavailable: 'aiModelUnavailableErr',
+  ai_not_configured: 'aiNotConfiguredErr',
+  ai_language_failed: 'aiLanguageFailedErr',
+};
+
+/** The translated message for a backend error code, else the server's own message. */
+function errorMessageFor(err, t) {
+  const key = err instanceof ApiError ? ANALYZE_ERROR_MESSAGE_KEYS[err.code] : '';
+  return (key && t[key]) || err?.message || t.errorGeneric;
+}
+
+function hasExtension(file, extensions) {
+  const name = String(file?.name || '').toLowerCase();
+  return extensions.some((ext) => name.endsWith(ext));
+}
+
+function isPdfFile(file) {
+  return Boolean(file) && (file.type === 'application/pdf' || hasExtension(file, ['.pdf']));
+}
+
+function isImageFile(file) {
+  return (
+    Boolean(file) &&
+    (String(file.type).startsWith('image/') || hasExtension(file, ['.jpg', '.jpeg', '.png']))
+  );
+}
+
+function isSupportedUpload(file) {
+  if (SUPPORTED_MIME_TYPES.includes(file.type)) return true;
+  // Files saved from email or WhatsApp often arrive with no type or a generic one.
+  // Go by the extension; the server checks the real content.
+  const genericType = !file.type || file.type === 'application/octet-stream';
+  return genericType && hasExtension(file, ['.pdf', '.jpg', '.jpeg', '.png']);
+}
+
+function forgetPdfPassword() {
+  pdfPassword = '';
+  pdfPasswordDraft = '';
+}
 const DEFAULT_NOTIFICATION_PREFERENCES = {
   in_app: true,
   email: true,
@@ -26,6 +85,7 @@ let reminderFormDraft = {
   offset_type: 'one_day_before',
   custom_datetime: '',
   notes: '',
+  channels: null, // null: the account's notification preferences
 };
 
 /** Today's date in the browser's own timezone (toISOString() would give the UTC date). */
@@ -50,6 +110,100 @@ function reminderDateTimeInput(isoDateTime) {
   return `${values.year}-${values.month}-${values.day}T${values.hour}:${values.minute}`;
 }
 
+// New in-app notifications are created by the server's scheduler, so the page asks for
+// them: when the Notifications page opens, when the tab becomes visible, and every minute.
+const NOTIFICATION_POLL_MS = 60 * 1000;
+let notificationPollTimer = null;
+let notificationRequestSeq = 0;
+
+function notificationSignature(items) {
+  return JSON.stringify((items || []).map((n) => [n.id, n.read_at]));
+}
+
+export async function refreshNotifications({ showLoading = false } = {}) {
+  if (!getState().user) return;
+  const seq = ++notificationRequestSeq;
+  if (showLoading) setState({ notificationsLoading: true, notificationError: '' });
+  try {
+    const res = await api.listNotifications();
+    if (seq !== notificationRequestSeq || !getState().user) return;
+    const st = getState();
+    const items = Array.isArray(res.notifications) ? res.notifications : [];
+    const unread = Number(res.unread_count) || 0;
+    const changed =
+      unread !== st.notificationUnreadCount ||
+      notificationSignature(items) !== notificationSignature(st.notifications);
+    // Re-render only when something changed, so polling never disturbs a form being typed.
+    if (changed || st.notificationsLoading || st.notificationError) {
+      setState({
+        notifications: items,
+        notificationUnreadCount: unread,
+        notificationsLoading: false,
+        notificationError: '',
+      });
+    }
+  } catch (err) {
+    if (seq !== notificationRequestSeq || !getState().user) return;
+    const st = getState();
+    const t = UI_TRANSLATIONS[st.language] || UI_TRANSLATIONS.English;
+    const message = err.message || t.errorGeneric;
+    if (st.notificationsLoading || st.notificationError !== message) {
+      setState({ notificationsLoading: false, notificationError: message });
+    }
+  }
+}
+
+function refreshWhenVisible() {
+  if (document.visibilityState === 'visible') void refreshNotifications();
+}
+
+export function startNotificationPolling() {
+  if (notificationPollTimer) return;
+  notificationPollTimer = setInterval(refreshWhenVisible, NOTIFICATION_POLL_MS);
+  document.addEventListener('visibilitychange', refreshWhenVisible);
+}
+
+export function stopNotificationPolling() {
+  clearInterval(notificationPollTimer);
+  notificationPollTimer = null;
+  document.removeEventListener('visibilitychange', refreshWhenVisible);
+  notificationRequestSeq += 1; // ignore replies that arrive after logout
+}
+
+const DELIVERY_TONES = {
+  sent: 'bg-[#0A5C44]/12 text-[#0A5C44]',
+  failed: 'bg-[#F25438]/12 text-[#B32E17]',
+  partial: 'bg-[#FFD233]/40 text-[#152922]',
+};
+
+/** "Reminder sent" plus how each chosen channel was delivered (from the server's log). */
+function renderReminderDelivery(reminder, t) {
+  const delivery = reminder.delivery || {};
+  const names = {
+    in_app: t.inAppNotificationsLabel,
+    email: t.emailNotificationsLabel,
+    browser_push: t.browserPushNotificationsLabel,
+  };
+  const chips = Object.entries(delivery)
+    .filter(([, result]) => result && result.status && !String(result.status).startsWith('disabled'))
+    .map(([channel, result]) => {
+      const tone = DELIVERY_TONES[result.status] || 'bg-[#F4EDD8] text-[#4B6159]';
+      return `<span class="inline-flex rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${tone}">${escapeHtml(names[channel] || channel)}: ${escapeHtml(String(result.status).replace(/_/g, ' '))}</span>`;
+    })
+    .join('');
+  if (!chips && !reminder.notified_at) return '';
+  return `
+    <div class="flex flex-wrap items-center gap-1.5 pt-1.5">
+      ${reminder.notified_at ? `<span class="inline-flex rounded-full bg-[#0A5C44] text-white px-2.5 py-0.5 text-[11px] font-semibold">${escapeHtml(t.reminderSentBadge)}</span>` : ''}
+      ${chips ? `<span class="text-[11px] text-[#4B6159]">${escapeHtml(t.deliveryLabel)}:</span>${chips}` : ''}
+    </div>`;
+}
+
+/** The account's notification preferences, used as defaults for a new reminder. */
+function accountChannels(user) {
+  return { ...DEFAULT_NOTIFICATION_PREFERENCES, ...(user?.notification_preferences || {}) };
+}
+
 export async function refreshWorkspaceData() {
   if (workspaceRefreshInFlight) {
     workspaceRefreshQueued = true;
@@ -72,6 +226,7 @@ export async function refreshWorkspaceData() {
           reminders: rRes.reminders || [],
           notificationLogs: rRes.notification_logs || [],
           notifications: nRes.notifications || [],
+          notificationUnreadCount: Number(nRes.unread_count) || 0,
           systemStatus: sRes || null,
           workspaceError: '',
         });
@@ -187,6 +342,9 @@ async function translateRecord(target, nextLang, targetKey, seq) {
 async function handleGlobalLanguageSwitch(nextLang, handlers) {
   // Quick switches overlap; only the latest one may apply its results.
   const seq = ++translationSeq;
+  // Silence the old language before anything re-renders; reading continues from the
+  // same section once the explanation is shown in the new language.
+  prepareVoiceForLanguageSwitch(nextLang);
   handlers.onChangeLanguage(nextLang);
   try {
     const res = await api.updateLanguage(nextLang);
@@ -210,7 +368,10 @@ async function handleGlobalLanguageSwitch(nextLang, handlers) {
   if (st.translatingResult !== jobs.length > 0) {
     setState({ translatingResult: jobs.length > 0 });
   }
-  if (!jobs.length) return;
+  if (!jobs.length) {
+    settleVoiceLanguageSwitch(); // nothing to translate: continue now, or stop if impossible
+    return;
+  }
 
   const results = await Promise.allSettled(jobs);
   if (seq !== translationSeq) return;
@@ -218,8 +379,10 @@ async function handleGlobalLanguageSwitch(nextLang, handlers) {
   const t = UI_TRANSLATIONS[getState().language] || UI_TRANSLATIONS.English;
   setState({
     translatingResult: false,
-    ...(failed ? { analyzeError: failed.reason?.message || t.errorGeneric } : {}),
+    ...(failed ? { analyzeError: errorMessageFor(failed.reason, t) } : {}),
   });
+  // A failed translation must not let the old language resume.
+  settleVoiceLanguageSwitch();
 }
 
 function handleFileChosen(file) {
@@ -228,17 +391,18 @@ function handleFileChosen(file) {
 
   if (!file) {
     if (st.filePreviewUrl) URL.revokeObjectURL(st.filePreviewUrl);
+    forgetPdfPassword();
     setState({
       selectedFile: null,
       filePreviewUrl: '',
       activeAnalysis: null,
       analyzeError: '',
+      pdfPasswordPrompt: '',
     });
     return;
   }
 
-  const allowed = ['application/pdf', 'image/jpeg', 'image/jpg', 'image/png'];
-  if (!allowed.includes(file.type)) {
+  if (!isSupportedUpload(file)) {
     setState({ analyzeError: t.unsupportedFileErr, activeAnalysis: null });
     return;
   }
@@ -248,11 +412,13 @@ function handleFileChosen(file) {
   }
 
   if (st.filePreviewUrl) URL.revokeObjectURL(st.filePreviewUrl);
+  forgetPdfPassword();
   setState({
     selectedFile: file,
     filePreviewUrl: URL.createObjectURL(file),
     activeAnalysis: null,
     analyzeError: '',
+    pdfPasswordPrompt: '',
   });
 }
 
@@ -280,6 +446,7 @@ async function runDocumentAnalysis(confirmDetectedState = false, overrideState =
     setState({
       analyzing: true,
       analyzeError: '',
+      pdfPasswordPrompt: '',
       autoPlayVoice: false,
       currentStageIdx: 0,
     });
@@ -296,6 +463,7 @@ async function runDocumentAnalysis(confirmDetectedState = false, overrideState =
       selected_state: stateToUse,
       language: getState().language,
       confirm_detected_state: confirmDetectedState,
+      pdf_password: pdfPassword,
     });
     if (!res || !res.analysis) {
       throw new Error(t.errorGeneric);
@@ -311,10 +479,20 @@ async function runDocumentAnalysis(confirmDetectedState = false, overrideState =
     });
     void refreshWorkspaceData();
   } catch (err) {
-    setState({
-      analyzing: false,
-      analyzeError: err.message || t.errorGeneric,
-    });
+    const code = err instanceof ApiError ? err.code : '';
+    if (code === 'pdf_password_required' || code === 'pdf_password_incorrect') {
+      pdfPassword = '';
+      setState({
+        analyzing: false,
+        analyzeError: '',
+        pdfPasswordPrompt: code === 'pdf_password_incorrect' ? 'incorrect' : 'required',
+      });
+    } else {
+      setState({
+        analyzing: false,
+        analyzeError: errorMessageFor(err, t),
+      });
+    }
   } finally {
     if (stageTimer) clearInterval(stageTimer);
     analysisRequestInFlight = false;
@@ -326,9 +504,7 @@ export function renderDashboard(container, handlers) {
   const t = UI_TRANSLATIONS[st.language] || UI_TRANSLATIONS.English;
   const user = st.user;
   if (!user) return;
-  const unreadNotificationCount = (st.notifications || []).filter(
-    (item) => !item.read_at
-  ).length;
+  const unreadNotificationCount = Number(st.notificationUnreadCount) || 0;
 
   const navItems = [
     { key: 'overview', label: t.navOverview, icon: 'layout-dashboard' },
@@ -462,6 +638,9 @@ export function renderDashboard(container, handlers) {
       setState({ activeTab: tab });
       if (tab === 'portals' && (!st.portals || st.portals.length === 0)) {
         void loadDirectoryPortals();
+      }
+      if (tab === 'notifications') {
+        void refreshNotifications({ showLoading: true });
       }
     });
   });
@@ -729,11 +908,11 @@ function renderTabBody(st, t, user, upcomingReminders, completedReminders) {
                 </div>
 
                 ${
-                  st.selectedFile.type.startsWith('image/') && st.filePreviewUrl
+                  isImageFile(st.selectedFile) && st.filePreviewUrl
                     ? `<div class="rounded-2xl overflow-hidden border border-[#152922]/15 bg-white max-h-72 flex items-center justify-center">
                         <img src="${escapeHtml(st.filePreviewUrl)}" alt="${escapeHtml(st.selectedFile.name)}" class="max-h-72 object-contain" />
                       </div>`
-                    : st.selectedFile.type === 'application/pdf' && st.filePreviewUrl
+                    : isPdfFile(st.selectedFile) && st.filePreviewUrl
                       ? `<div class="rounded-2xl overflow-hidden border border-[#152922]/15 bg-white">
                           <iframe src="${escapeHtml(st.filePreviewUrl)}" title="${escapeHtml(st.selectedFile.name)}" class="w-full h-64"></iframe>
                         </div>`
@@ -741,6 +920,45 @@ function renderTabBody(st, t, user, upcomingReminders, completedReminders) {
                 }
               </div>
             `
+            }
+
+            ${
+              st.pdfPasswordPrompt && st.selectedFile && !st.analyzing
+                ? `
+              <form id="an-pdf-password-form" class="rounded-2xl border border-[#0A5C44]/30 bg-[#FBF6E6] p-5 space-y-3">
+                <div class="flex items-start gap-3">
+                  ${iconSvg('key-round', 'w-5 h-5 text-[#0A5C44] shrink-0 mt-0.5')}
+                  <div class="space-y-1">
+                    <p class="text-sm font-bold text-[#152922]">${escapeHtml(t.pdfPasswordTitle)}</p>
+                    <p class="text-xs text-[#4B6159]">${escapeHtml(t.pdfPasswordHelp)}</p>
+                  </div>
+                </div>
+                ${
+                  st.pdfPasswordPrompt === 'incorrect'
+                    ? `<p role="alert" class="text-xs font-semibold text-[#B32E17]">${escapeHtml(t.pdfPasswordIncorrect)}</p>`
+                    : ''
+                }
+                <div class="flex flex-col sm:flex-row gap-2">
+                  <input
+                    id="an-pdf-password"
+                    type="password"
+                    required
+                    autocomplete="off"
+                    aria-label="${escapeHtml(t.pdfPasswordLabel)}"
+                    placeholder="${escapeHtml(t.pdfPasswordLabel)}"
+                    class="flex-1 rounded-xl border border-[#152922]/20 bg-white px-3.5 py-2 text-sm"
+                  />
+                  <button
+                    type="submit"
+                    class="inline-flex items-center justify-center gap-1.5 px-5 py-2 rounded-full bg-[#F25438] hover:bg-[#dc4327] text-white text-sm font-bold transition-colors whitespace-nowrap"
+                  >
+                    ${iconSvg('key-round', 'w-4 h-4')}
+                    ${escapeHtml(t.pdfPasswordSubmit)}
+                  </button>
+                </div>
+              </form>
+            `
+                : ''
             }
 
             ${
@@ -932,6 +1150,7 @@ function renderTabBody(st, t, user, upcomingReminders, completedReminders) {
                 placeholder="${escapeHtml(t.notesPlaceholder)}"
               >${escapeHtml(reminderFormDraft.notes)}</textarea>
             </div>
+            ${renderChannelChoices(reminderFormDraft.channels || accountChannels(user), Boolean(st.systemStatus?.pushConfigured), t)}
             <button type="submit" class="px-6 py-2.5 rounded-full bg-[#0A5C44] text-white text-sm font-bold">
               ${escapeHtml(st.editingReminderId ? t.updateReminderBtn : t.saveReminderBtn)}
             </button>
@@ -969,6 +1188,7 @@ function renderTabBody(st, t, user, upcomingReminders, completedReminders) {
                       </span>
                     </div>
                     ${r.notes ? `<p class="text-xs text-[#4B6159] pt-1">${escapeHtml(r.notes)}</p>` : ''}
+                    ${renderReminderDelivery(r, t)}
                   </div>
 
                   <div class="flex items-center gap-2 shrink-0">
@@ -1146,7 +1366,7 @@ function renderTabBody(st, t, user, upcomingReminders, completedReminders) {
 
   if (st.activeTab === 'notifications') {
     const notifications = Array.isArray(st.notifications) ? st.notifications : [];
-    const unreadCount = notifications.filter((item) => !item.read_at).length;
+    const unreadCount = Number(st.notificationUnreadCount) || 0;
     const inAppEnabled = Boolean(
       (user.notification_preferences || DEFAULT_NOTIFICATION_PREFERENCES).in_app
     );
@@ -1175,6 +1395,13 @@ function renderTabBody(st, t, user, upcomingReminders, completedReminders) {
         ${
           !inAppEnabled
             ? `<p class="rounded-2xl bg-[#FBF6E6] p-4 text-sm text-[#4B6159]">${escapeHtml(t.inAppNotificationsOptInHint)}</p>`
+            : ''
+        }
+        ${
+          st.notificationsLoading && notifications.length === 0
+            ? `<p role="status" class="rounded-2xl bg-[#FBF6E6] p-4 text-sm text-[#4B6159] flex items-center gap-2">
+                ${iconSvg('loader', 'w-4 h-4 animate-spin')} ${escapeHtml(t.notificationsLoading)}
+              </p>`
             : notifications.length === 0
               ? `<p class="rounded-2xl bg-[#FBF6E6] p-4 text-sm text-[#4B6159]">${escapeHtml(t.noNotificationsYet)}</p>`
               : `<div class="space-y-3">
@@ -1185,7 +1412,11 @@ function renderTabBody(st, t, user, upcomingReminders, completedReminders) {
                       item.read_at ? 'bg-[#FBF6E6]' : 'bg-[#0A5C44]/10 border border-[#0A5C44]/20'
                     }">
                       <div class="space-y-1">
-                        <p class="text-sm font-bold text-[#152922]">${escapeHtml(item.title)}</p>
+                        <p class="text-sm font-bold text-[#152922]">
+                          ${item.read_at ? '' : '<span class="inline-block w-2 h-2 rounded-full bg-[#F25438] mr-1.5 align-middle" aria-hidden="true"></span>'}
+                          ${escapeHtml(item.title)}
+                        </p>
+                        ${item.message ? `<p class="text-xs text-[#152922]">${escapeHtml(item.message)}</p>` : ''}
                         <p class="text-xs text-[#4B6159]">
                           ${escapeHtml(t.deadlineNotificationLabel)}:
                           <span class="font-mono-tabular font-semibold">${escapeHtml(item.deadline_date)}</span>
@@ -1417,7 +1648,7 @@ function renderTabBody(st, t, user, upcomingReminders, completedReminders) {
               <strong>
                 ${escapeHtml(
                   st.systemStatus.databaseMode === 'mongodb_atlas'
-                    ? `${t.dbAtlasLabel} (${st.systemStatus.databaseName || 'nagrikai_dev'})`
+                    ? `${t.dbAtlasLabel} (${st.systemStatus.databaseName || ''})`
                     : t.dbLocalLabel
                 )}
               </strong>
@@ -1469,13 +1700,33 @@ function wireTabEvents(container, st, t, user, handlers) {
     container.querySelector('#an-change-state')?.addEventListener('click', () => {
       stopVoiceAssistantSpeech();
       if (st.filePreviewUrl) URL.revokeObjectURL(st.filePreviewUrl);
+      forgetPdfPassword();
       setState({
         selectedState: '',
         selectedFile: null,
         filePreviewUrl: '',
         activeAnalysis: null,
         analyzeError: '',
+        pdfPasswordPrompt: '',
       });
+    });
+
+    const pdfPasswordInput = container.querySelector('#an-pdf-password');
+    if (pdfPasswordInput) {
+      // The dashboard re-renders on any state change; keep what was typed.
+      pdfPasswordInput.value = pdfPasswordDraft;
+      pdfPasswordInput.addEventListener('input', (e) => {
+        pdfPasswordDraft = e.target.value;
+      });
+      if (!document.activeElement || document.activeElement === document.body) {
+        pdfPasswordInput.focus();
+      }
+    }
+    container.querySelector('#an-pdf-password-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      pdfPassword = pdfPasswordDraft;
+      pdfPasswordDraft = '';
+      void runDocumentAnalysis(false);
     });
 
     container.querySelectorAll('[data-select-state]').forEach((btn) => {
@@ -1529,6 +1780,8 @@ function wireTabEvents(container, st, t, user, handlers) {
       renderAnalysisResult(resultSlot, {
         analysis: st.activeAnalysis,
         reminders: st.reminders,
+        defaultChannels: accountChannels(user),
+        pushConfigured: Boolean(st.systemStatus?.pushConfigured),
         translating: st.translatingResult,
         autoPlayVoice: st.autoPlayVoice,
         onLanguageSwitch: (nextLang) => handleGlobalLanguageSwitch(nextLang, handlers),
@@ -1563,6 +1816,7 @@ function wireTabEvents(container, st, t, user, handlers) {
         offset_type: 'one_day_before',
         custom_datetime: '',
         notes: '',
+        channels: accountChannels(user),
       };
       setState({
         editingReminderId: null,
@@ -1600,6 +1854,13 @@ function wireTabEvents(container, st, t, user, handlers) {
       const fd = new FormData(form);
       const offsetType = String(fd.get('offset_type') || 'one_day_before');
       const customDt = String(fd.get('custom_datetime') || '');
+      const channels = readChannelChoices(fd);
+      if (!Object.values(channels).some(Boolean)) {
+        reminderRequestInFlight = false;
+        if (submitButton) submitButton.disabled = false;
+        setState({ remErr: t.noChannelSelectedErr, remMsg: '' });
+        return;
+      }
       try {
         if (st.editingReminderId) {
           await api.updateReminder(st.editingReminderId, {
@@ -1609,6 +1870,7 @@ function wireTabEvents(container, st, t, user, handlers) {
             deadline_date: String(fd.get('deadline_date') || ''),
             offset_type: offsetType,
             custom_datetime: offsetType === 'custom' ? customDt : undefined,
+            channels,
           });
           setState({
             showCreateReminder: false,
@@ -1624,6 +1886,7 @@ function wireTabEvents(container, st, t, user, handlers) {
             offset_type: offsetType,
             custom_datetime: offsetType === 'custom' ? customDt : undefined,
             notes: String(fd.get('notes') || '').trim(),
+            channels,
           });
           setState({
             showCreateReminder: false,
@@ -1666,6 +1929,7 @@ function wireTabEvents(container, st, t, user, handlers) {
           offset_type: rem.offset_type || 'one_day_before',
           custom_datetime: reminderDateTimeInput(rem.remind_at),
           notes: rem.notes || '',
+          channels: { ...accountChannels(user), ...(rem.channels || {}) },
         };
         setState({
           editingReminderId: rem.id,
@@ -1696,8 +1960,7 @@ function wireTabEvents(container, st, t, user, handlers) {
     container.querySelector('#notifications-mark-all-read')?.addEventListener('click', async () => {
       try {
         await api.markAllNotificationsRead();
-        await refreshWorkspaceData();
-        setState({ notificationError: '' }, false);
+        await refreshNotifications();
       } catch (err) {
         setState({ notificationError: err.message || t.errorGeneric });
       }
@@ -1706,9 +1969,9 @@ function wireTabEvents(container, st, t, user, handlers) {
     container.querySelectorAll('[data-notification-read]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         try {
+          btn.disabled = true;
           await api.markNotificationRead(btn.dataset.notificationRead);
-          await refreshWorkspaceData();
-          setState({ notificationError: '' }, false);
+          await refreshNotifications();
         } catch (err) {
           setState({ notificationError: err.message || t.errorGeneric });
         }
@@ -1727,6 +1990,8 @@ function wireTabEvents(container, st, t, user, handlers) {
       renderAnalysisResult(histResultSlot, {
         analysis: st.historyViewing,
         reminders: st.reminders,
+        defaultChannels: accountChannels(user),
+        pushConfigured: Boolean(st.systemStatus?.pushConfigured),
         translating: st.translatingResult,
         autoPlayVoice: st.historyAutoPlay,
         onLanguageSwitch: (nextLang) => handleGlobalLanguageSwitch(nextLang, handlers),
@@ -1852,7 +2117,10 @@ function wireTabEvents(container, st, t, user, handlers) {
         });
       } catch (err) {
         setState({
-          notificationPrefErr: err.message || t.errorGeneric,
+          notificationPrefErr:
+            err?.code === 'push_permission_denied'
+              ? t.pushPermissionDeniedHelp
+              : err.message || t.errorGeneric,
           notificationPrefMsg: '',
         });
       }

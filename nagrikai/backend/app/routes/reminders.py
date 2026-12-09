@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
-from typing import Dict
+from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.database import db
 from app.models.domain import REMINDER_OFFSETS
-from app.schemas.reminder import CreateReminderRequest, UpdateReminderRequest
+from app.schemas.reminder import CreateReminderRequest, ReminderChannels, UpdateReminderRequest
+from app.services.reminder_service import channel_choices
 from app.services.security import get_current_user
 from app.utils.date_parser import (
     compute_remind_at_iso,
@@ -31,6 +32,35 @@ def _utc_now() -> datetime:
 def _is_in_past(remind_at_iso: str) -> bool:
     remind_at = datetime.fromisoformat(remind_at_iso.replace("Z", "+00:00"))
     return remind_at <= _utc_now()
+
+
+def _resolve_channels(
+    requested: Optional[ReminderChannels], base: Dict[str, bool]
+) -> Dict[str, bool]:
+    """Channels for a reminder: the request's choices over `base`, at least one on."""
+    channels = dict(base)
+    if requested is not None:
+        channels.update(
+            {name: value for name, value in requested.model_dump().items() if value is not None}
+        )
+    if not any(channels.values()):
+        raise HTTPException(
+            status_code=400, detail="Choose at least one way to be notified for this reminder."
+        )
+    return channels
+
+
+def _account_channels(user_id: str) -> Dict[str, bool]:
+    user = db.users.find_by_id(user_id) or {}
+    return channel_choices({}, user)
+
+
+def _public_reminder(reminder: Dict[str, Any], delivery: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """The reminder as the frontend sees it: no scheduler bookkeeping, plus how each
+    channel was delivered for its current time."""
+    item = {k: v for k, v in reminder.items() if k not in ("claim_owner", "claim_until")}
+    item["delivery"] = delivery.get(f"{reminder.get('id')}|{reminder.get('remind_at')}", {})
+    return item
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)
@@ -96,6 +126,8 @@ def create_reminder(
     # A past time would fire within seconds; automatic reminders skip these too.
     if _is_in_past(remind_at):
         raise HTTPException(status_code=400, detail=_PAST_REMINDER_MESSAGE)
+    # Stored explicitly, so the reminder later notifies exactly as the user chose now.
+    channels = _resolve_channels(payload.channels, _account_channels(current_user["id"]))
     now = _utc_now().isoformat().replace("+00:00", "Z")
 
     record = {
@@ -109,6 +141,7 @@ def create_reminder(
         "deadline_date": payload.deadline_date,
         "remind_at": remind_at,
         "offset_type": valid_offset,
+        "channels": channels,
         "timezone": "Asia/Kolkata",
         "status": "upcoming",
         "completed_at": None,
@@ -118,14 +151,18 @@ def create_reminder(
     db.reminders.insert(record)
     # The scheduler picks up due reminders within 30 seconds; running it here
     # would process every user's reminders inside this one request.
-    return {"reminder": record}
+    return {"reminder": _public_reminder(record, {})}
 
 
 @router.get("")
 def list_reminders(current_user: Dict[str, str] = Depends(get_current_user)):
     reminders = db.reminders.list_by_user(current_user["id"])
+    delivery = db.notification_logs.channels_by_reminder(current_user["id"])
     logs = db.notification_logs.list_by_user(current_user["id"])
-    return {"reminders": reminders, "notification_logs": logs}
+    return {
+        "reminders": [_public_reminder(r, delivery) for r in reminders],
+        "notification_logs": logs,
+    }
 
 
 @router.put("/{reminder_id}")
@@ -186,6 +223,12 @@ def update_reminder(
         raise HTTPException(status_code=400, detail=_PAST_REMINDER_MESSAGE)
     # A new time means a new notification is due.
     notified_at = None if remind_at_changed else existing.get("notified_at")
+    base_channels = (
+        existing["channels"]
+        if isinstance(existing.get("channels"), dict)
+        else _account_channels(current_user["id"])
+    )
+    channels = _resolve_channels(payload.channels, base_channels)
 
     updated = db.reminders.update_for_user(
         reminder_id,
@@ -200,13 +243,14 @@ def update_reminder(
             ),
             "deadline_date": next_deadline,
             "offset_type": next_offset,
+            "channels": channels,
             "remind_at": remind_at,
             # A new time means a new notification is due.
             "notified_at": notified_at,
             "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         },
     )
-    return {"reminder": updated}
+    return {"reminder": _public_reminder(updated, {}) if updated else updated}
 
 
 @router.patch("/{reminder_id}/complete")

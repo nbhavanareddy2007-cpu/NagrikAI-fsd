@@ -56,6 +56,8 @@ const state = {
   reminders: [],
   notificationLogs: [],
   notifications: [],
+  notificationUnreadCount: 0, // all unread for the user (the list holds only the newest 50)
+  notificationsLoading: false,
   notificationError: '',
   workspaceError: '',
   portals: [],
@@ -70,6 +72,7 @@ const state = {
   analyzing: false,
   currentStageIdx: 0,
   analyzeError: '',
+  pdfPasswordPrompt: '', // '' | 'required' | 'incorrect'
   activeAnalysis: null,
   translatingResult: false,
   autoPlayVoice: false,

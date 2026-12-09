@@ -8,7 +8,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.config import get_settings
+from app.config import env_overrides_ignored, get_settings
 from app.database import close_database, init_database
 from app.routes import (
     auth,
@@ -34,6 +34,13 @@ logger = logging.getLogger("nagrikai.main")
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    ignored = env_overrides_ignored()
+    if ignored:
+        logger.warning(
+            "These variables are also set in the OS environment with different values; "
+            "using backend/.env instead: %s",
+            ", ".join(ignored),
+        )
     init_database()
     start_reminder_scheduler()
     logger.info("NagrikAI FastAPI backend initialized.")
@@ -65,10 +72,13 @@ app.add_middleware(
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(_request: Request, exc: HTTPException) -> JSONResponse:
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"error": str(exc.detail), "detail": exc.detail},
-    )
+    # detail={"message", "code"} gives the frontend a stable code to act on and translate.
+    if isinstance(exc.detail, dict) and "message" in exc.detail:
+        message = str(exc.detail["message"])
+        content = {"error": message, "detail": message, "code": exc.detail.get("code")}
+    else:
+        content = {"error": str(exc.detail), "detail": exc.detail}
+    return JSONResponse(status_code=exc.status_code, content=content, headers=exc.headers)
 
 
 @app.exception_handler(RequestValidationError)

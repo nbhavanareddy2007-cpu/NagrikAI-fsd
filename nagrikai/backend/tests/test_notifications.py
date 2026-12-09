@@ -279,13 +279,17 @@ class NotificationPreferenceTests(unittest.TestCase):
         )
 
     def test_notification_list_returns_unread_count(self):
+        # The list holds only the newest 50; the count covers every unread notification.
         notifications = [{"read_at": None}, {"read_at": "2026-06-24T12:00:00Z"}]
         with patch(
             "app.routes.notifications.db.notifications.list_by_user",
             return_value=notifications,
-        ):
+        ), patch(
+            "app.routes.notifications.db.notifications.count_unread", return_value=73
+        ) as count_unread:
             result = list_notifications(current_user={"id": "user-1"})
-        self.assertEqual(result["unread_count"], 1)
+        count_unread.assert_called_once_with("user-1")
+        self.assertEqual(result["unread_count"], 73)
 
 
 if __name__ == "__main__":

@@ -13,7 +13,9 @@ function getErrorMessage(path, status, data) {
             .join(' ')
         : '';
 
-  if (path === '/api/documents/analyze') {
+  // Older backends send no error code; only then guess the reason from the text.
+  // With a code the caller shows the matching translated message.
+  if (path === '/api/documents/analyze' && !(data && data.code)) {
     const providerError = message.toLowerCase();
     if (/gemini_api_key|gemini_model/.test(providerError)) {
       return 'AI analysis is not configured correctly on the backend. Please contact the administrator.';
@@ -33,10 +35,12 @@ function getErrorMessage(path, status, data) {
 }
 
 export class ApiError extends Error {
-  constructor(message, status) {
+  constructor(message, status, code = '') {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    // Stable machine-readable reason (e.g. 'pdf_password_required') when the backend sends one.
+    this.code = code;
   }
 }
 
@@ -76,7 +80,11 @@ async function request(path, options = {}) {
     onUnauthorized();
   }
   if (!response.ok) {
-    throw new ApiError(getErrorMessage(path, response.status, data), response.status);
+    throw new ApiError(
+      getErrorMessage(path, response.status, data),
+      response.status,
+      (data && typeof data.code === 'string' && data.code) || ''
+    );
   }
   return data;
 }
@@ -181,6 +189,9 @@ export const api = {
     formData.append('language', payload.language);
     if (payload.confirm_detected_state) {
       formData.append('confirm_detected_state', 'true');
+    }
+    if (payload.pdf_password) {
+      formData.append('pdf_password', payload.pdf_password);
     }
     return request('/api/documents/analyze', {
       method: 'POST',

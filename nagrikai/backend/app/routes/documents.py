@@ -20,10 +20,11 @@ from app.database import db
 from app.models.domain import SUPPORTED_LANGUAGES, SUPPORTED_STATES
 from app.schemas.document import AskQuestionRequest, TranslateAnalysisRequest
 from app.services.ai_service import analyze_document_pipeline, answer_document_question
-from app.services.llm_provider import LlmConfigurationError
-from app.services.ocr_service import extract_and_validate_document
+from app.services.llm_provider import AiServiceUnavailable, LlmConfigurationError
+from app.services.ocr_service import DocumentRejected, extract_and_validate_document
 from app.services.security import get_current_user
 from app.services.translation_service import translate_stored_analysis
+from app.utils.language_check import language_problems
 from app.utils.date_parser import (
     compute_remind_at_iso,
     is_validated_actionable_deadline,
@@ -47,7 +48,9 @@ def _translated_view(record: Dict[str, Any], language: str) -> Dict[str, Any]:
     if language == source.get("language"):
         return source
     cached = (record.get("translations") or {}).get(language)
-    if cached:
+    # A cached translation saved before language checking existed may not be in that
+    # language at all; translate it again rather than serve it.
+    if cached and not language_problems(cached, language):
         return cached
     return translate_stored_analysis(source, language)
 
@@ -105,12 +108,51 @@ def _build_auto_reminder_records(
     return records
 
 
-ALLOWED_MIME_TYPES = {
-    "application/pdf",
-    "image/jpeg",
-    "image/jpg",
-    "image/png",
-}
+_INVALID_FILE_TYPE = "Invalid file type. Only PDF, JPG, JPEG, and PNG files are accepted."
+_AI_BUSY_MESSAGE = (
+    "The AI service is busy right now, so this document could not be read. "
+    "Please try again in a minute."
+)
+
+
+def _sniff_file_type(data: bytes) -> Optional[str]:
+    """The file's real type from its first bytes. Browsers may send an empty or generic
+    type (application/octet-stream), and renamed files carry the wrong one."""
+    if b"%PDF-" in data[:1024]:  # the spec allows junk before the header
+        return "application/pdf"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    return None
+
+
+_AI_QUOTA_MESSAGE = (
+    "The AI service's usage quota or rate limit has been reached, so this document could not "
+    "be read. Please try again later; if this keeps happening, the administrator must raise "
+    "the quota."
+)
+
+
+def _ai_busy(exc: AiServiceUnavailable) -> HTTPException:
+    code = getattr(exc, "code", "ai_busy")
+    logger.warning("AI provider unavailable (%s): %s", code, exc)
+    message = {
+        "ai_quota_exceeded": _AI_QUOTA_MESSAGE,
+        "ai_language_failed": (
+            "The explanation could not be produced in the selected language. "
+            "Please try again, or choose another language."
+        ),
+    }.get(code, _AI_BUSY_MESSAGE)
+    return HTTPException(status_code=503, detail={"message": message, "code": code})
+
+
+def _ai_setup(exc: LlmConfigurationError) -> HTTPException:
+    """Key or model problem: the message tells the administrator what to fix (no secrets)."""
+    code = getattr(exc, "code", "ai_not_configured")
+    logger.error("AI provider setup problem (%s): %s", code, exc)
+    return HTTPException(status_code=503, detail={"message": str(exc), "code": code})
+
 
 @router.post("/api/documents/analyze")
 def analyze_document(
@@ -118,6 +160,8 @@ def analyze_document(
     selected_state: str = Form(...),
     language: str = Form("English"),
     confirm_detected_state: str = Form("false"),
+    # Used only to open a protected PDF in memory; never stored or logged.
+    pdf_password: str = Form(""),
     current_user: Dict[str, str] = Depends(get_current_user),
 ):
     if selected_state not in SUPPORTED_STATES:
@@ -127,13 +171,6 @@ def analyze_document(
         )
     if language not in SUPPORTED_LANGUAGES:
         raise HTTPException(status_code=400, detail="Unsupported language selected.")
-
-    mime_type = (file.content_type or "").lower().strip()
-    if mime_type not in ALLOWED_MIME_TYPES:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid file type. Only PDF, JPG, JPEG, and PNG files are accepted.",
-        )
 
     settings = get_settings()
     # Read at most limit + 1 bytes so an oversized upload is never held in memory whole.
@@ -151,10 +188,24 @@ def analyze_document(
             status_code=400,
             detail=f"File exceeds {settings.max_upload_mb} MB limit. Please upload a smaller file.",
         )
+    mime_type = _sniff_file_type(file_bytes)
+    if mime_type is None:
+        del file_bytes
+        raise HTTPException(status_code=400, detail=_INVALID_FILE_TYPE)
 
     try:
         # Stage 1 & 2: Strictly in-memory OCR/PDF extraction; never persist file or raw text
-        ocr = extract_and_validate_document(file_bytes, mime_type)
+        ocr = extract_and_validate_document(file_bytes, mime_type, password=pdf_password)
+    except DocumentRejected as exc:
+        raise HTTPException(
+            status_code=400, detail={"message": exc.message, "code": exc.code}
+        ) from exc
+    except LlmConfigurationError as exc:  # includes OcrNotConfigured
+        raise _ai_setup(exc) from exc
+    except AiServiceUnavailable as exc:  # includes OcrServiceUnavailable
+        raise _ai_busy(exc) from exc
+    except Exception as exc:
+        raise _server_error(exc, "Document analysis failed. Please try again.") from exc
     finally:
         # Release uploaded file buffer immediately
         del file_bytes
@@ -167,7 +218,9 @@ def analyze_document(
             confirm_detected_state=(confirm_detected_state.lower() == "true"),
         )
     except LlmConfigurationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise _ai_setup(exc) from exc
+    except AiServiceUnavailable as exc:
+        raise _ai_busy(exc) from exc
     except Exception as exc:
         raise _server_error(exc, "Document analysis failed. Please try again.") from exc
 
@@ -240,7 +293,9 @@ def get_analysis(
         try:
             return {"analysis": _public(_translated_view(record, language))}
         except LlmConfigurationError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise _ai_setup(exc) from exc
+        except AiServiceUnavailable as exc:
+            raise _ai_busy(exc) from exc
         except Exception as exc:
             raise _server_error(exc, "Translation failed. Please try again.") from exc
 
@@ -263,7 +318,9 @@ def translate_analysis(
     try:
         view = _public(_translated_view(record, payload.language))
     except LlmConfigurationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise _ai_setup(exc) from exc
+    except AiServiceUnavailable as exc:
+        raise _ai_busy(exc) from exc
     except Exception as exc:
         raise _server_error(exc, "Translation failed. Please try again.") from exc
 
@@ -307,7 +364,9 @@ def ask_question(
         )
         return {"answer": answer}
     except LlmConfigurationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise _ai_setup(exc) from exc
+    except AiServiceUnavailable as exc:
+        raise _ai_busy(exc) from exc
     except Exception as exc:
         raise _server_error(exc, "Could not answer the question. Please try again.") from exc
 

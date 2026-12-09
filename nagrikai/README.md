@@ -8,7 +8,7 @@ This `nagrikai/` directory contains the complete migrated codebase (`nagrikai/fr
 
 ## Final Migration Checklist (All 14 Requirements)
 
-1. **Isolated Development Database (`nagrikai_dev`)**: Configured via `MONGODB_DB_NAME=nagrikai_dev` in `.env.example`, `config.py`, and `render.yaml` so production databases are never modified during development.
+1. **Shared MongoDB Atlas Database (`NagrikAI_fsd`)**: Local development and the deployed backend use the same database, set by `MONGODB_DB_NAME=NagrikAI_fsd` in `.env.example`, `config.py`, and `render.yaml`, so accounts and history are the same in both.
 2. **Email Verification & Recovery**: `email_verifications` stores expiring, hashed one-time codes for account verification and password recovery; codes expire after 15 minutes and are limited to five attempts.
 3. **Modular Non-Mandatory OCR**: `backend/app/services/ocr_service.py` uses **PyMuPDF (`fitz`)** in-memory for PDFs and routes scanned PDFs/images through `OCR_PROVIDER` (`auto` -> `gemini_vision` / `google_cloud_vision` / optional lazy-imported `tesseract`). Tesseract is strictly optional.
 4. **Modular AI Providers (`gemini` Primary, `openai` Optional)**: `backend/app/services/llm_provider.py` keeps Gemini as primary and OpenAI as an optional alternative, raising explicit configuration errors rather than assuming keys or models.
@@ -33,7 +33,7 @@ nagrikai/
 ├── README.md
 ├── backend/
 │   ├── .env.example
-│   ├── render.yaml
+│   ├── constraints.txt
 │   ├── requirements.txt
 │   └── app/
 │       ├── __init__.py
@@ -124,7 +124,7 @@ cp .env.example .env
 
 Edit `nagrikai/backend/.env` and provide at minimum:
 - `MONGODB_URI` (your MongoDB Atlas connection string)
-- `MONGODB_DB_NAME=nagrikai_dev`
+- `MONGODB_DB_NAME=NagrikAI_fsd`
 - `JWT_SECRET` (random 32+ character secret)
 - `GEMINI_API_KEY` (when `LLM_PROVIDER=gemini`) or `OPENAI_API_KEY` (when `LLM_PROVIDER=openai`)
 - `SMTP_HOST`, `SMTP_USER`, `SMTP_PASS` (required for email verification and password recovery)
@@ -200,25 +200,11 @@ Reminder channel outcomes are recorded independently. Failed email or push chann
 
 ---
 
-## Deployment Instructions (Vercel + Render / Railway)
+## Deployment
 
-### Backend on Render (using `nagrikai/backend/render.yaml`) or Railway
-1. Connect your GitHub repository to Render/Railway with **Root Directory** set to `nagrikai/backend` (or adjust `render.yaml` `rootDir`).
-2. **Build Command**: `pip install -r requirements.txt`
-3. **Start Command**: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
-4. Configure environment variables:
-   - `MONGODB_URI`, `MONGODB_DB_NAME=nagrikai_dev` (or production DB name once ready)
-   - `JWT_SECRET`
-   - `LLM_PROVIDER=gemini` & `GEMINI_API_KEY` (and optionally `OPENAI_API_KEY`)
-   - `OCR_PROVIDER=auto`
-   - `CORS_ORIGINS=https://your-nagrikai-app.vercel.app`
-   - `SMTP_*` credentials are required for new account verification and password recovery; they also enable live deadline reminder emails.
-   - To enable browser push, set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY`, and `VAPID_SUBJECT`; keep the private key in the hosting provider's secret environment configuration.
-
-### Frontend on Vercel (`nagrikai/frontend`)
-1. Point `<meta name="nagrikai-api-base" content="https://your-backend.onrender.com" />` in `nagrikai/frontend/index.html` to your deployed FastAPI URL.
-2. Deploy `nagrikai/frontend` on Vercel (Framework Preset: **Other**, Build Command: none, Output Directory: `.`).
-3. `nagrikai/frontend/vercel.json` handles SPA routing and security headers.
+Frontend on **Vercel**, backend on **Render** (paid Starter web service), database on **MongoDB Atlas** (`NagrikAI_fsd`, shared with local development).
+Step-by-step instructions, the architecture comparison and troubleshooting are in **[DEPLOYMENT.md](DEPLOYMENT.md)**.
+The Render Blueprint is `render.yaml` at the repository root; Python is pinned by `.python-version`, and `backend/constraints.txt` pins the tested package versions.
 
 ---
 
@@ -231,7 +217,7 @@ Reminder channel outcomes are recorded independently. Failed email or push chann
 
 ### Not Yet Runtime-Tested (Requires Local/Cloud Environment with Dependencies & Keys)
 1. FastAPI startup against a configured production-like environment.
-2. MongoDB Atlas connection (`nagrikai_dev`) and database index creation.
+2. MongoDB Atlas connection (`NagrikAI_fsd`) and database index creation.
 3. Real document OCR and live Gemini/OpenAI analysis, translation, and Q&A.
 4. SMTP delivery for account verification, password recovery, and reminder alerts.
 5. End-to-end browser push delivery using deployment VAPID keys and browser permission.

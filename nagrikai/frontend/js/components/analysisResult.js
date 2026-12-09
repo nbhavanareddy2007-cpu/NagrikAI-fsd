@@ -2,6 +2,7 @@ import { SUPPORTED_LANGUAGES, UI_TRANSLATIONS } from '../i18n.js';
 import { api } from '../api.js';
 import { escapeHtml, iconSvg, safeUrl } from '../utils/dom.js';
 import { mountVoiceAssistant } from './voiceAssistant.js';
+import { readChannelChoices, renderChannelChoices } from './reminderChannels.js';
 
 const checklistProgressMap = new Map();
 const ACTIONABLE_DEADLINE_TYPES = new Set([
@@ -20,6 +21,8 @@ export function renderAnalysisResult(
   {
     analysis,
     reminders = [],
+    defaultChannels = { in_app: true, email: true, browser_push: false },
+    pushConfigured = false,
     translating = false,
     autoPlayVoice = false,
     onLanguageSwitch,
@@ -539,6 +542,7 @@ export function renderAnalysisResult(
                   class="w-full rounded-xl border border-[#152922]/20 bg-white px-3 py-2 text-xs text-[#152922]"
                   placeholder="${escapeHtml(t.notesPlaceholder)}"
                 >${escapeHtml(`${activeReminderDate.label} (${activeReminderDate.date_text})`)}</textarea>
+                ${renderChannelChoices(defaultChannels, pushConfigured, t)}
                 ${remErrorMsg ? `<p class="text-xs text-[#F25438]">${escapeHtml(remErrorMsg)}</p>` : ''}
                 <div class="flex items-center gap-2">
                   <button
@@ -835,6 +839,12 @@ export function renderAnalysisResult(
       const fd = new FormData(e.currentTarget);
       const offsetType = String(fd.get('offset_type') || 'one_day_before');
       const customDt = String(fd.get('custom_datetime') || '');
+      const channels = readChannelChoices(fd);
+      if (!Object.values(channels).some(Boolean)) {
+        remErrorMsg = t.noChannelSelectedErr;
+        paint(false);
+        return;
+      }
 
       remSaving = true;
       remErrorMsg = '';
@@ -850,6 +860,7 @@ export function renderAnalysisResult(
           deadline_date: activeReminderDate.normalized_date,
           offset_type: offsetType,
           custom_datetime: offsetType === 'custom' ? customDt : undefined,
+          channels,
         });
         remSaving = false;
         remSuccessMsg = t.reminderSavedMsg;

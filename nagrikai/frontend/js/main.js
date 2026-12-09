@@ -3,7 +3,13 @@ import { api, ApiError, setUnauthorizedHandler } from './api.js';
 import { disableBrowserPush } from './browserPush.js';
 import { loadLandingPortals, renderLandingPage } from './components/landing.js';
 import { renderAuthPages } from './components/auth.js';
-import { loadDirectoryPortals, refreshWorkspaceData, renderDashboard } from './components/dashboard.js';
+import {
+  loadDirectoryPortals,
+  refreshWorkspaceData,
+  renderDashboard,
+  startNotificationPolling,
+  stopNotificationPolling,
+} from './components/dashboard.js';
 import { cleanupVoiceAssistant } from './components/voiceAssistant.js';
 import { UI_TRANSLATIONS } from './i18n.js';
 
@@ -12,6 +18,7 @@ const appRoot = document.getElementById('app');
 function clearSession(patch = {}) {
   const st = getState();
   cleanupVoiceAssistant();
+  stopNotificationPolling();
   setAuthToken(null);
   if (st.filePreviewUrl) URL.revokeObjectURL(st.filePreviewUrl);
   setState({
@@ -22,6 +29,7 @@ function clearSession(patch = {}) {
     reminders: [],
     notificationLogs: [],
     notifications: [],
+    notificationUnreadCount: 0,
     selectedState: '',
     selectedFile: null,
     filePreviewUrl: '',
@@ -65,6 +73,7 @@ const handlers = {
     });
     void refreshWorkspaceData();
     void loadDirectoryPortals();
+    startNotificationPolling();
   },
 
   async onLogout() {

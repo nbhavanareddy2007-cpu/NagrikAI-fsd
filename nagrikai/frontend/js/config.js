@@ -3,10 +3,10 @@
  *
  * Resolution order:
  * 1. Explicit runtime global: window.NAGRIKAI_CONFIG?.API_BASE_URL
- * 2. Meta tag in index.html: <meta name="nagrikai-api-base" content="https://..." />
- * 3. URL query override (?api=https://...), only when the page itself runs on localhost
- * 4. Local development fallback: http://localhost:8000 when running on localhost / 127.0.0.1 / file://
- * 5. Same-origin ('') when deployed behind a reverse proxy.
+ * 2. On localhost / 127.0.0.1 / file://: the ?api=https://... query override, else
+ *    the local backend http://127.0.0.1:8000 (the meta tag is ignored locally)
+ * 3. On the hosted site: meta tag in index.html <meta name="nagrikai-api-base" content="https://..." />
+ * 4. Same-origin ('') when deployed behind a reverse proxy.
  */
 
 const DEFAULT_LOCAL_BACKEND = 'http://127.0.0.1:8000';
@@ -35,14 +35,14 @@ export function getApiBaseUrl() {
     // and uploaded ID documents to someone else's server.
     if (isLocal) {
       const fromQuery = normalizeUrl(new URLSearchParams(window.location.search).get('api'));
-      if (fromQuery) return fromQuery;
+      // Local development always talks to the local backend, never to the deployed
+      // one named in the <meta> tag below (which is for the hosted site).
+      return fromQuery || DEFAULT_LOCAL_BACKEND;
     }
 
     const meta = document.querySelector('meta[name="nagrikai-api-base"]');
     const fromMeta = normalizeUrl(meta ? meta.getAttribute('content') : '');
     if (fromMeta) return fromMeta;
-
-    if (isLocal) return DEFAULT_LOCAL_BACKEND;
   }
   return '';
 }

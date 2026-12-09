@@ -246,7 +246,7 @@ class AutomaticReminderTests(unittest.TestCase):
             result = analyze_document(
                 file=UploadFile(
                     filename="notice.pdf",
-                    file=BytesIO(b"pdf"),
+                    file=BytesIO(b"%PDF-1.7\n%test"),  # the route checks the real file type
                     headers=Headers({"content-type": "application/pdf"}),
                 ),
                 selected_state="Karnataka",

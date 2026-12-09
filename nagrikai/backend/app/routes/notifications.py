@@ -20,7 +20,8 @@ def list_notifications(current_user: Dict[str, str] = Depends(get_current_user))
     items = db.notifications.list_by_user(current_user["id"])
     return {
         "notifications": items,
-        "unread_count": sum(1 for item in items if not item.get("read_at")),
+        # Counted in the database: the list shows only the newest 50.
+        "unread_count": db.notifications.count_unread(current_user["id"]),
     }
 
 

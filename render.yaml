@@ -1,0 +1,92 @@
+# Render Blueprint for the NagrikAI backend (FastAPI). Render reads this file from the
+# repository root. The frontend is deployed separately on Vercel (nagrikai/frontend).
+#
+# Secrets marked "sync: false" are entered once in the Render dashboard when the
+# Blueprint is created; they are never stored in this repository.
+services:
+  - type: web
+    name: nagrikai-backend
+    runtime: python
+    # Not "free": free web services sleep after 15 minutes without traffic (the reminder
+    # scheduler then stops) and block outbound SMTP on ports 25/465/587 (sign-up
+    # verification codes and reminder emails could not be sent).
+    plan: starter
+    region: singapore
+    rootDir: nagrikai/backend
+    # Only backend changes, this file and the Python version pin redeploy the backend.
+    buildFilter:
+      paths:
+        - nagrikai/backend/**
+        - render.yaml
+        - .python-version
+    buildCommand: pip install -r requirements.txt -c constraints.txt
+    # One process: the reminder scheduler runs inside it.
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      # Python version the test suite passed with (also pinned by /.python-version).
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: APP_ENV
+        value: production
+      # Same Atlas database as local development (backend/.env), so both share users
+      # and history. Exact case matters: Atlas rejects names differing only in case.
+      - key: MONGODB_DB_NAME
+        value: NagrikAI_fsd
+      - key: MONGODB_URI
+        sync: false
+      # Signs login tokens. Render generates a long random value once.
+      - key: JWT_SECRET
+        generateValue: true
+      # Exact Vercel address(es) of the frontend, comma-separated, no trailing slash,
+      # e.g. https://nagrikai.vercel.app
+      - key: CORS_ORIGINS
+        sync: false
+
+      # --- Gemini (analysis, OCR, translation, voice) ---
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: LLM_PROVIDER
+        value: gemini
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_FALLBACK_MODEL
+        value: gemini-3.1-flash-lite
+      - key: GEMINI_EXTRA_FALLBACK_MODELS
+        value: gemini-3.5-flash
+      - key: OCR_PROVIDER
+        value: auto
+      - key: TRANSLATION_PROVIDER
+        value: llm
+      - key: TTS_PROVIDER
+        value: gemini_tts
+      - key: GEMINI_TTS_MODEL
+        value: gemini-3.8-flash-lite-tts
+      - key: GEMINI_TTS_FALLBACK_MODELS
+        value: gemini-3.8-flash-tts
+      - key: AI_TIMEOUT_SECONDS
+        value: "120"
+      - key: MAX_UPLOAD_MB
+        value: "12"
+
+      # --- Email: sign-up codes, password reset, reminder emails ---
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_USE_TLS
+        value: "true"
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: SMTP_FROM
+        sync: false
+
+      # --- Browser push (optional; leave empty to keep push turned off) ---
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        sync: false

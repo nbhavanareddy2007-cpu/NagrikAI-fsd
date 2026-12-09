@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import html
 import json
+import logging
 from typing import Any, Dict, List
 
 import httpx
 
 from app.config import get_settings
 from app.models.domain import SUPPORTED_LANGUAGES
-from app.services.llm_provider import get_llm_provider
+from app.services.llm_provider import AiServiceUnavailable, get_llm_provider, parse_json_object
+from app.utils.language_check import language_problems
+
+logger = logging.getLogger("nagrikai.translation")
 
 GOOGLE_LANG_CODES: Dict[str, str] = {
     "English": "en",
@@ -368,7 +372,9 @@ def translate_stored_analysis(
             raise RuntimeError(
                 "GOOGLE_TRANSLATE_API_KEY is not configured in .env for TRANSLATION_PROVIDER=google_translate."
             )
-        return _translate_via_google_api(record, target_language, api_key)
+        return _verified(
+            _translate_via_google_api(record, target_language, api_key), target_language
+        )
 
     llm = get_llm_provider()
     payload = _build_translation_payload(record)
@@ -495,10 +501,39 @@ def translate_stored_analysis(
         "Do not translate verbatim date context or original date text.\n\n"
         + json.dumps(payload, ensure_ascii=False)
     )
-    raw = llm.generate_text(
-        system_instruction="You are an accurate Indian multilingual translator for NagrikAI. Output strict JSON only.",
-        user_prompt=prompt,
-        response_json_schema=schema,
+    system_instruction = (
+        "You are an accurate Indian multilingual translator for NagrikAI. Output strict JSON only. "
+        "Keep URLs, amounts, dates and reference numbers exactly as written."
     )
-    translated = json.loads(raw or "{}")
-    return _apply_translated_payload(record, target_language, translated)
+    result = None
+    for attempt in range(2):
+        raw = llm.generate_text(
+            system_instruction=system_instruction,
+            user_prompt=prompt,
+            response_json_schema=schema,
+        )
+        result = _apply_translated_payload(record, target_language, parse_json_object(raw))
+        problems = language_problems(result, target_language)
+        if not problems:
+            return result
+        logger.warning(
+            "Translation to %s came back in another language (%s); attempt %d.",
+            target_language, ", ".join(problems), attempt + 1,
+        )
+        system_instruction += (
+            f" Your previous answer was not in {target_language}: write every prose field "
+            f"entirely in {target_language} script."
+        )
+    return _verified(result, target_language)
+
+
+def _verified(result: Dict[str, Any], target_language: str) -> Dict[str, Any]:
+    """The translation, unless it is not actually in the target language: then a clear
+    error, never English (or another language) shown under the chosen label."""
+    problems = language_problems(result, target_language)
+    if problems:
+        raise AiServiceUnavailable(
+            f"The translation into {target_language} failed (fields: {', '.join(problems)}).",
+            code="ai_language_failed",
+        )
+    return result

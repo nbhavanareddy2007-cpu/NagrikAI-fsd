@@ -23,7 +23,10 @@ export async function enableBrowserPush() {
 
   const permission = await Notification.requestPermission();
   if (permission !== 'granted') {
-    throw new Error('Allow browser notifications to enable reminder alerts.');
+    // 'denied' is remembered by the browser: only the site settings can undo it.
+    const error = new Error('Allow browser notifications to enable reminder alerts.');
+    error.code = permission === 'denied' ? 'push_permission_denied' : 'push_permission_dismissed';
+    throw error;
   }
 
   const scriptUrl = new URL('../service-worker.js', import.meta.url);

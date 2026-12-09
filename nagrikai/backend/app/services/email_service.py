@@ -28,6 +28,8 @@ def send_reminder_email(
     notes: str = "",
 ) -> Dict[str, str]:
     settings = get_settings()
+    # A line break in a header raises an error (and could inject headers): flatten them.
+    title = " ".join(str(title).split())
     subject = f"NagrikAI Reminder: {title}"
     lines = [
         f"Hello {full_name},",
