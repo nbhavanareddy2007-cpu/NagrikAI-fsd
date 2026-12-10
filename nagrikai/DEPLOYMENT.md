@@ -48,6 +48,7 @@ Local development and the deployed backend share the Atlas database `NagrikAI_fs
 |---|---|
 | `MONGODB_URI` | Your Atlas connection string (same as local) |
 | `GEMINI_API_KEY` | Your Gemini API key |
+| `GEMINI_TTS_API_KEYS` | Optional: more Gemini keys for **voice only**, comma-separated, each from a **different** Google Cloud project (keys of one project share its quota). Tried in order when the previous key's voice quota is used up; when all are used up the browser voice reads instead. |
 | `CORS_ORIGINS` | Leave as `https://placeholder.invalid` for now; set in Step 4 |
 | `SMTP_HOST` | `smtp.gmail.com` |
 | `SMTP_USER` | Your Gmail address |

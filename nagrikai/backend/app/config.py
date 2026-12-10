@@ -93,6 +93,10 @@ class Settings(BaseSettings):
     gemini_tts_fallback_models: str = Field(
         default="gemini-3.8-flash-lite-tts,gemini-3.8-flash-tts", alias="GEMINI_TTS_FALLBACK_MODELS"
     )
+    # Optional extra Gemini API keys for voice only, comma-separated, tried in order after
+    # GEMINI_API_KEY when its voice quota is used up. Gemini quotas belong to a Google
+    # Cloud project, so a key adds capacity only if it comes from a different project.
+    gemini_tts_api_keys: str = Field(default="", alias="GEMINI_TTS_API_KEYS")
 
     # Optional SMTP email alerts
     smtp_host: str = Field(default="", alias="SMTP_HOST")

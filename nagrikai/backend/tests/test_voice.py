@@ -55,6 +55,8 @@ class VoiceGenerationTests(unittest.TestCase):
 
     def setUp(self):
         FakeTts.calls, FakeTts.script = [], []
+        ai_service.voice_quota.clear()  # quota memory must not leak between tests
+        self.addCleanup(ai_service.voice_quota.clear)
 
     def test_audio_is_playable_wav_with_its_duration(self):
         out = self.speak()

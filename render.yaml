@@ -7,9 +7,10 @@ services:
   - type: web
     name: nagrikai-backend
     runtime: python
-    # Not "free": free web services sleep after 15 minutes without traffic (the reminder
-    # scheduler then stops) and block outbound SMTP on ports 25/465/587 (sign-up
-    # verification codes and reminder emails could not be sent).
+    # Free plan, chosen for now. Known limits: it sleeps after 15 minutes without traffic
+    # (the reminder scheduler stops with it) and blocks outbound SMTP on ports 25/465/587,
+    # so sign-up codes, password resets and reminder emails cannot be sent from it.
+    # A paid instance type (e.g. starter) removes both limits.
     plan: free
     region: singapore
     rootDir: nagrikai/backend
@@ -64,6 +65,11 @@ services:
         value: gemini-3.8-flash-lite-tts
       - key: GEMINI_TTS_FALLBACK_MODELS
         value: gemini-3.8-flash-tts
+      # Optional: more Gemini keys for voice only, comma-separated, tried in order when
+      # the previous key's voice quota is used up. Each must be from a DIFFERENT Google
+      # Cloud project: keys of one project share that project's quota.
+      - key: GEMINI_TTS_API_KEYS
+        sync: false
       - key: AI_TIMEOUT_SECONDS
         value: "120"
       - key: MAX_UPLOAD_MB

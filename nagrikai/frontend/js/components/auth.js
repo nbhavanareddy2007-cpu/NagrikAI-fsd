@@ -488,7 +488,12 @@ export function renderAuthPages(container, handlers) {
       showEmailVerification(email, res.message || t.authVerifySubtitle);
     } catch (err) {
       const message = err.message || t.errorGeneric;
-      if (/could not deliver the requested authentication email/i.test(message)) {
+      // Waiting for verification, or the code email failed: the code screen can resend.
+      if (
+        err.code === 'email_unverified' ||
+        err.code === 'email_delivery_failed' ||
+        /could not deliver the requested authentication email/i.test(message)
+      ) {
         showEmailVerification(email, message);
       } else {
         setState({ authLoading: false, authError: message });

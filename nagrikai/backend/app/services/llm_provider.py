@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
+import threading
 import time
-from typing import Any, Dict, List, Optional, Protocol
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Protocol, Tuple
+from zoneinfo import ZoneInfo
 
 from app.config import get_settings
 
@@ -39,6 +43,12 @@ _MODEL_UNAVAILABLE_RE = re.compile(
 _QUOTA_RE = re.compile(r"\b429\b|RESOURCE_EXHAUSTED|quota|rate.?limit|RateLimitError", re.IGNORECASE)
 _KEY_LIKE_RE = re.compile(r"AIza[0-9A-Za-z_\-]{20,}|sk-[0-9A-Za-z_\-]{16,}")
 _RETRY_BACKOFF_SECONDS = 2.0
+# A daily limit ("...PerDay..." quota id) resets at midnight Pacific time; any other 429
+# is a per-minute limit that Gemini says how long to wait for ("retryDelay": "37s").
+_DAILY_QUOTA_RE = re.compile(r"PerDay|per day|daily", re.IGNORECASE)
+_RETRY_DELAY_RE = re.compile(r"retry ?Delay'?\"?:? ?'?\"?([0-9.]+)s|retry in ([0-9.]+) ?s", re.IGNORECASE)
+_QUOTA_RESET_TZ = ZoneInfo("America/Los_Angeles")
+_SHORT_QUOTA_REST_SECONDS = 60.0
 
 
 class LlmConfigurationError(RuntimeError):
@@ -115,6 +125,63 @@ def setup_error(
             code="ai_model_unavailable",
         )
     return None
+
+
+def quota_scope(exc: BaseException) -> Optional[Tuple[str, float]]:
+    """For a quota error (429 / RESOURCE_EXHAUSTED): ("daily" | "short", seconds to rest).
+    None for any other error."""
+    detail = f"{_status(exc)} {exc}"
+    if not re.search(r"\b429\b|RESOURCE_EXHAUSTED", detail):
+        return None
+    if _DAILY_QUOTA_RE.search(detail):
+        now = datetime.now(_QUOTA_RESET_TZ)
+        reset = (now + timedelta(days=1)).replace(hour=0, minute=0, second=5, microsecond=0)
+        return "daily", max(60.0, (reset - now).total_seconds())
+    match = _RETRY_DELAY_RE.search(detail)
+    delay = float(next(g for g in match.groups() if g)) if match else _SHORT_QUOTA_REST_SECONDS
+    return "short", min(max(delay, 1.0), 300.0)
+
+
+def key_fingerprint(api_key: str) -> str:
+    """A short, non-reversible name for an API key: safe in logs and bookkeeping."""
+    return "key-" + hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:8]
+
+
+class QuotaBook:
+    """Remembers which (key, model) pairs are over quota, and which keys Gemini rejected,
+    so an exhausted quota or a bad key is not called again on every request."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._resting: Dict[Tuple[str, str], Tuple[float, str]] = {}
+        self._rejected: Dict[str, str] = {}
+
+    def rest(self, key_id: str, model: str, scope: str, seconds: float) -> None:
+        with self._lock:
+            self._resting[(key_id, model)] = (time.monotonic() + seconds, scope)
+
+    def resting(self, key_id: str, model: str) -> Optional[str]:
+        with self._lock:
+            entry = self._resting.get((key_id, model))
+            if entry and entry[0] > time.monotonic():
+                return entry[1]
+            self._resting.pop((key_id, model), None)
+            return None
+
+    def reject(self, key_id: str, code: str) -> None:
+        """A key Gemini called invalid or unauthorized: never used again until restart
+        (changing a key's value on Render restarts the service)."""
+        with self._lock:
+            self._rejected[key_id] = code
+
+    def rejected(self, key_id: str) -> Optional[str]:
+        with self._lock:
+            return self._rejected.get(key_id)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._resting.clear()
+            self._rejected.clear()
 
 
 def is_auth_error(exc: BaseException) -> bool:

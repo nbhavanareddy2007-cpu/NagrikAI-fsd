@@ -23,7 +23,10 @@ from app.services.llm_provider import (
     AI_TIMEOUT_SECONDS,
     AiServiceUnavailable,
     LlmConfigurationError,
+    QuotaBook,
     is_transient_error,
+    key_fingerprint,
+    quota_scope,
     sanitize_error,
     setup_error,
     LlmProvider,
@@ -1112,6 +1115,113 @@ def _tts_models(settings: Any) -> List[str]:
     return models if settings.gemini_tts_model.strip() else []
 
 
+_KEY_SEPARATORS_RE = re.compile(r"[,;\s]+")
+
+
+def _extra_tts_keys(raw: str) -> List[str]:
+    """GEMINI_TTS_API_KEYS as typed into a dashboard: commas, semicolons, spaces or line
+    breaks between keys, optional quotes, even a pasted "GEMINI_TTS_API_KEYS=" prefix."""
+    text = str(raw or "").strip()
+    if text.upper().startswith("GEMINI_TTS_API_KEYS="):
+        text = text.split("=", 1)[1]
+    return [part.strip().strip("'\"") for part in _KEY_SEPARATORS_RE.split(text) if part.strip().strip("'\"")]
+
+
+def _tts_api_keys(settings: Any) -> List[str]:
+    """GEMINI_API_KEY first, then GEMINI_TTS_API_KEYS (voice only), without duplicates."""
+    names = [str(settings.gemini_api_key or "").strip(), *_extra_tts_keys(getattr(settings, "gemini_tts_api_keys", ""))]
+    keys: List[str] = []
+    for key in names:
+        if key and key != "MY_GEMINI_API_KEY" and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def voice_key_summary() -> Dict[str, Any]:
+    """What the backend read for voice, safe to log or show: counts and fingerprints only."""
+    settings = get_settings()
+    extra = _extra_tts_keys(getattr(settings, "gemini_tts_api_keys", ""))
+    keys = _tts_api_keys(settings)
+    return {
+        "provider": (settings.tts_provider or "").strip().lower(),
+        "key_count": len(keys),
+        "extra_keys_read": len(extra),
+        "duplicates_ignored": len(extra) + (1 if str(settings.gemini_api_key or "").strip() else 0) - len(keys),
+        "fingerprints": [key_fingerprint(k) for k in keys],
+        "models": _tts_models(settings),
+    }
+
+
+# Which voice (key, model) pairs are over quota and which keys were rejected. Per process.
+voice_quota = QuotaBook()
+_VOICE_BUSY_REST_SECONDS = 20.0
+
+
+def _speak_with_key(
+    client: Any, key_id: str, label: str, models: List[str], prompt_text: str, config: Any,
+    outcomes: List[str], problems: List[str], daily_spent: Dict[str, str],
+) -> Optional[Dict[str, Any]]:
+    """Tries every voice model with one key. Returns audio, or None after recording why
+    each model failed. Raises nothing for quota, overload or a rejected key."""
+    for model in models:
+        resting = voice_quota.resting(key_id, model)
+        if resting:
+            outcomes.append("quota" if resting != "busy" else "busy")
+            problems.append(f"{label} {model}: skipped, {resting} limit still resting")
+            logger.info("Voice: skipping %s with %s (%s limit still resting).", label, model, resting)
+            continue
+        logger.info("Voice: trying %s with %s.", label, model)
+        for attempt in range(2):  # an occasional reply carries no audio; one retry fixes it
+            try:
+                response = client.models.generate_content(model=model, contents=prompt_text, config=config)
+            except Exception as exc:
+                reason = f"{label} {model}: {sanitize_error(exc)}"
+                problem = setup_error("Gemini", label, model, exc)
+                if problem is not None and problem.code != "ai_model_unavailable":
+                    voice_quota.reject(key_id, problem.code)
+                    logger.error("Gemini rejected %s (%s); it will not be used again.", label, problem.code)
+                    outcomes.append(problem.code)
+                    problems.append(f"{label}: {problem.code}")
+                    return None  # invalid or unauthorized: no other model with this key
+                if problem is not None:
+                    outcomes.append("unavailable")
+                    problems.append(reason)
+                    break
+                scope = quota_scope(exc)
+                if scope is not None:
+                    # Over quota: rest this key's model until the limit can have reset.
+                    voice_quota.rest(key_id, model, scope[0], scope[1])
+                    logger.warning("Voice quota (%s) used up for %s %s; resting %.0fs.", scope[0], label, model, scope[1])
+                    if scope[0] == "daily" and model in daily_spent:
+                        # Keys of one Google Cloud project share its quota: a second key
+                        # that is out of the same daily limit at once adds no capacity.
+                        logger.warning(
+                            "%s hit the same daily limit on %s as %s: they probably belong to the "
+                            "same Google Cloud project and share one quota. Use a key from a "
+                            "different project in GEMINI_TTS_API_KEYS.", label, model, daily_spent[model],
+                        )
+                    elif scope[0] == "daily":
+                        daily_spent[model] = label
+                    outcomes.append("quota")
+                    problems.append(reason)
+                    break
+                if not is_transient_error(exc):
+                    raise RuntimeError(f"Gemini TTS error ({model}): {sanitize_error(exc)}") from exc
+                # Overloaded (503) or timed out: move on now, and give this model a short rest.
+                voice_quota.rest(key_id, model, "busy", _VOICE_BUSY_REST_SECONDS)
+                logger.warning("Voice model busy, trying the next option: %s", reason)
+                outcomes.append("busy")
+                problems.append(reason)
+                break
+            audio = _inline_audio(response)
+            if audio is not None:
+                return audio
+            if attempt == 1:
+                outcomes.append("busy")
+                problems.append(f"{label} {model}: reply contained no audio")
+    return None
+
+
 def _inline_audio(response: Any) -> Optional[Dict[str, Any]]:
     """The reply's audio as playable WAV (base64), or None when it carries no audio."""
     candidates = getattr(response, "candidates", None) or []
@@ -1167,9 +1277,9 @@ def generate_server_speech_audio(text: str, language: str) -> Dict[str, str]:
         )
 
     if provider == "gemini_tts":
-        api_key = settings.gemini_api_key.strip()
+        api_keys = _tts_api_keys(settings)
         models = _tts_models(settings)
-        if not api_key or not models:
+        if not api_keys or not models:
             raise LlmConfigurationError(
                 "GEMINI_API_KEY and GEMINI_TTS_MODEL must be configured when TTS_PROVIDER=gemini_tts."
             )
@@ -1184,10 +1294,6 @@ def generate_server_speech_audio(text: str, language: str) -> Dict[str, str]:
         from google import genai
         from google.genai import types
 
-        client = genai.Client(
-            api_key=api_key,
-            http_options=types.HttpOptions(timeout=AI_TIMEOUT_SECONDS * 1000),
-        )
         prompt_text = f"Read the following citizen explanation clearly and calmly in {language}: {clean}"
         config = types.GenerateContentConfig(
             response_modalities=["AUDIO"],
@@ -1197,28 +1303,41 @@ def generate_server_speech_audio(text: str, language: str) -> Dict[str, str]:
                 )
             ),
         )
-        last_problem, last_code = "no audio", "ai_busy"
-        for model in models:
-            for _attempt in range(2):  # an occasional reply carries no audio; one retry fixes it
-                try:
-                    response = client.models.generate_content(
-                        model=model, contents=prompt_text, config=config
-                    )
-                except Exception as exc:
-                    problem = setup_error("Gemini", "GEMINI_API_KEY", model, exc)
-                    if problem is not None and problem.code != "ai_model_unavailable":
-                        raise problem from exc
-                    if problem is None and not is_transient_error(exc):
-                        raise RuntimeError(f"Gemini TTS error ({model}): {sanitize_error(exc)}") from exc
-                    # Over quota, overloaded or unavailable: the next voice model may work.
-                    last_problem = f"{model}: {sanitize_error(exc)}"
-                    last_code = "ai_quota_exceeded" if re.search(r"429|RESOURCE_EXHAUSTED|quota", str(exc)) else "ai_busy"
-                    logger.warning("Gemini TTS problem, trying the next voice model: %s", last_problem)
-                    break
-                audio = _inline_audio(response)
-                if audio is not None:
-                    return audio
-                last_problem = f"{model}: reply contained no audio"
-        raise AiServiceUnavailable(f"Voice generation failed: {last_problem}", code=last_code)
+        # Every configured key in turn, each with every voice model. A used-up quota rests
+        # that key's model until it can have reset; a key Gemini rejects is never used
+        # again. Each option is tried at most twice per request, so this always ends.
+        # When everything fails, the browser reads aloud instead (frontend) and the
+        # written explanation is unaffected. Keys appear in logs only as fingerprints.
+        outcomes: List[str] = []
+        daily_spent: Dict[str, str] = {}  # model -> the key that first hit its daily limit
+        problems: List[str] = []
+        for number, api_key in enumerate(api_keys, 1):
+            key_id = key_fingerprint(api_key)
+            label = f"voice key {number}/{len(api_keys)} ({key_id})"
+            rejected = voice_quota.rejected(key_id)
+            if rejected:
+                outcomes.append(rejected)
+                problems.append(f"{label}: {rejected}, skipped")
+                continue
+            client = genai.Client(
+                api_key=api_key,
+                http_options=types.HttpOptions(timeout=AI_TIMEOUT_SECONDS * 1000),
+            )
+            audio = _speak_with_key(
+                client, key_id, label, models, prompt_text, config, outcomes, problems, daily_spent
+            )
+            if audio is not None:
+                return audio
+        detail = "Voice generation failed: " + " | ".join(problems)
+        logger.warning("Voice: all %d key(s) failed; the browser voice takes over. %s", len(api_keys), detail)
+        if "busy" in outcomes:
+            raise AiServiceUnavailable(detail, code="ai_busy")
+        if "quota" in outcomes:
+            raise AiServiceUnavailable(detail, code="ai_quota_exceeded")
+        # Every key rejected or every model unavailable: an administrator must act.
+        for code in ("ai_key_invalid", "ai_permission_denied"):
+            if code in outcomes:
+                raise LlmConfigurationError(detail, code=code)
+        raise LlmConfigurationError(detail, code="ai_model_unavailable")
 
     raise RuntimeError(f"Unsupported TTS_PROVIDER='{provider}'.")

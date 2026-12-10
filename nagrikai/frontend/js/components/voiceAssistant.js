@@ -381,7 +381,24 @@ function voiceErrorMessage(err, t) {
   return [t.voiceGenerationFailedNote, (err && byCode[err.code]) || ''].filter(Boolean).join(' ');
 }
 
-function speakWithServerVoice(sections, startIndex, language, onUpdate) {
+// After the AI voice fails, the browser voice is used for a while before the server is
+// asked again: a used-up quota does not come back within minutes, an overload might.
+const SERVER_VOICE_REST_MS = {
+  ai_quota_exceeded: 10 * 60 * 1000,
+  ai_key_invalid: 10 * 60 * 1000,
+  ai_permission_denied: 10 * 60 * 1000,
+  ai_model_unavailable: 10 * 60 * 1000,
+  ai_not_configured: 10 * 60 * 1000,
+  tts_disabled: 10 * 60 * 1000,
+  default: 60 * 1000,
+};
+let serverVoiceRestUntil = 0;
+
+function serverVoiceResting() {
+  return Date.now() < serverVoiceRestUntil && webSpeechAvailable();
+}
+
+function speakWithServerVoice(sections, startIndex, language, isAutoAttempt, onUpdate) {
   const t = UI_TRANSLATIONS[language] || UI_TRANSLATIONS.English;
   const queue = [];
   sections.forEach((text, section) => {
@@ -412,18 +429,30 @@ function speakWithServerVoice(sections, startIndex, language, onUpdate) {
     pending.set(position, promise);
   };
 
-  const fail = (err) => {
+  const fail = (err, position = 0) => {
     if (!isCurrent()) return;
     cleanupAudioElement();
     playbackMode = null;
     speechStatus = 'idle';
     if (err && err.name === 'NotAllowedError') {
       autoplayBlocked = true; // the browser wants a click first; "Play" works
-    } else {
-      // Never silent and never another language: say why, keep the written text.
-      voiceNotice = voiceErrorMessage(err, t);
-      showTranscript = true;
+      onUpdate();
+      return;
     }
+    controller.abort(); // no more AI voice requests for this reading
+    serverVoiceRestUntil =
+      Date.now() + (SERVER_VOICE_REST_MS[err && err.code] || SERVER_VOICE_REST_MS.default);
+    if (webSpeechAvailable()) {
+      // Every AI voice option failed (quota, overload, setup): the browser reads on
+      // from the same section, in the same language, and says so.
+      const from = queue[Math.min(position, queue.length - 1)].section;
+      voiceNotice = t.voiceBrowserFallbackNote;
+      speakWithWebSpeech(sections, from, language, isAutoAttempt, onUpdate);
+      return;
+    }
+    // Never silent and never another language: say why, keep the written text.
+    voiceNotice = voiceErrorMessage(err, t);
+    showTranscript = true;
     onUpdate();
   };
 
@@ -442,7 +471,7 @@ function speakWithServerVoice(sections, startIndex, language, onUpdate) {
     try {
       data = await pending.get(position);
     } catch (err) {
-      fail(err);
+      fail(err, position);
       return;
     }
     if (!isCurrent()) return;
@@ -455,7 +484,7 @@ function speakWithServerVoice(sections, startIndex, language, onUpdate) {
     audio.onended = () => {
       if (isCurrent()) void playAt(position + 1);
     };
-    audio.onerror = () => fail(new Error('The audio could not be played.'));
+    audio.onerror = () => fail(new Error('The audio could not be played.'), position);
     const item = queue[position];
     const sectionChanged = item.section !== currentSection;
     currentSection = item.section;
@@ -466,7 +495,7 @@ function speakWithServerVoice(sections, startIndex, language, onUpdate) {
     try {
       await audio.play();
     } catch (err) {
-      fail(err);
+      fail(err, position);
       return;
     }
     if (!isCurrent()) {
@@ -502,9 +531,13 @@ async function startSpeech(content, language, isAutoAttempt, onUpdate, startInde
     isServerTtsPreferred() ||
     (sys && sys.ttsProvider && sys.ttsProvider !== 'browser_web_speech');
 
-  if (serverTtsActive) {
-    speakWithServerVoice(sections, startIndex, language, onUpdate);
+  if (serverTtsActive && !serverVoiceResting()) {
+    speakWithServerVoice(sections, startIndex, language, isAutoAttempt, onUpdate);
     return;
+  }
+  if (serverTtsActive) {
+    // The AI voice failed moments ago: read with the browser voice meanwhile.
+    voiceNotice = (UI_TRANSLATIONS[language] || UI_TRANSLATIONS.English).voiceBrowserFallbackNote;
   }
   speakWithWebSpeech(sections, startIndex, language, isAutoAttempt, onUpdate);
 }

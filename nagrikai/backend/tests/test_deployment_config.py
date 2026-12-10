@@ -53,7 +53,8 @@ class SharedDatabaseNameTests(unittest.TestCase):
     def test_credentials_are_not_in_the_deployment_file(self):
         env = render_env()
         self.assertEqual(env["APP_ENV"], "production")
-        for secret in ("MONGODB_URI", "GEMINI_API_KEY", "SMTP_USER", "SMTP_PASS", "VAPID_PRIVATE_KEY", "CORS_ORIGINS"):
+        for secret in ("MONGODB_URI", "GEMINI_API_KEY", "SMTP_USER", "SMTP_PASS", "VAPID_PRIVATE_KEY", "CORS_ORIGINS",
+                       "GEMINI_TTS_API_KEYS"):
             self.assertEqual(env[secret], "sync: false", secret)
         self.assertEqual(env["JWT_SECRET"], "generated")  # long random value created by Render
         self.assertNotRegex(RENDER_YAML.read_text(encoding="utf-8"), r"mongodb(\+srv)?://|AIza")
@@ -64,7 +65,13 @@ class RenderBlueprintTests(unittest.TestCase):
         text = RENDER_YAML.read_text(encoding="utf-8")
         self.assertIn("rootDir: nagrikai/backend", text)
         self.assertTrue((BACKEND / "app" / "main.py").exists())
-        self.assertNotRegex(text, r"plan:\s*free")  # free plan sleeps and blocks SMTP
+        if re.search(r"plan:\s*free", text):
+            # Free is allowed as a deliberate choice, but its limits must stay written
+            # next to it: it sleeps and it blocks SMTP (no sign-up or reminder emails).
+            comments = "\n".join(line for line in text.splitlines() if line.strip().startswith("#"))
+            self.assertRegex(comments, r"(?i)free plan")
+            self.assertRegex(comments, r"(?i)blocks outbound SMTP")
+            self.assertRegex(comments, r"(?i)sleeps")
         self.assertIn("-c constraints.txt", text)
         self.assertTrue((BACKEND / "constraints.txt").exists())
         self.assertIn("healthCheckPath: /api/health", text)

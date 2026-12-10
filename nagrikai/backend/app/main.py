@@ -20,6 +20,7 @@ from app.routes import (
     tts,
     users,
 )
+from app.services.ai_service import voice_key_summary
 from app.services.reminder_service import (
     start_reminder_scheduler,
     stop_reminder_scheduler,
@@ -43,6 +44,14 @@ async def lifespan(_app: FastAPI):
         )
     init_database()
     start_reminder_scheduler()
+    voice = voice_key_summary()
+    if voice["provider"] == "gemini_tts":
+        # Counts and fingerprints only, never a key: confirms GEMINI_TTS_API_KEYS was read.
+        logger.info(
+            "Voice: %d Gemini key(s) %s (GEMINI_API_KEY + %d from GEMINI_TTS_API_KEYS, %d duplicate(s) ignored); models: %s",
+            voice["key_count"], ", ".join(voice["fingerprints"]), voice["extra_keys_read"],
+            voice["duplicates_ignored"], ", ".join(voice["models"]) or "none",
+        )
     logger.info("NagrikAI FastAPI backend initialized.")
     try:
         yield

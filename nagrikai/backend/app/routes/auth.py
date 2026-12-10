@@ -171,12 +171,43 @@ def _is_stale_unverified(user: Dict[str, Any]) -> bool:
     return _utc_now() - created_at > _CODE_TTL
 
 
+def _has_live_code(email: str, purpose: str) -> bool:
+    """A code was emailed for this purpose and has not expired yet."""
+    record = db.email_verifications.find_latest(email, purpose)
+    if not record:
+        return False
+    try:
+        expires_at = datetime.fromisoformat(str(record["expires_at"]).replace("Z", "+00:00"))
+    except (KeyError, TypeError, ValueError):
+        return False
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return expires_at > _utc_now()
+
+
+def _can_replace_signup(user: Dict[str, Any]) -> bool:
+    """An unverified signup that nobody can finish any more: its code expired, or was
+    never delivered. Signing up again replaces it, so an email is never stuck. Safe:
+    the new signup still has to prove the inbox with a fresh code."""
+    if user.get("is_verified", True):
+        return False
+    return _is_stale_unverified(user) or not _has_live_code(user["email"], "email_verification")
+
+
 def _require_smtp() -> None:
     if not is_smtp_configured():
+        logger.error("Email codes cannot be sent: SMTP_HOST, SMTP_USER and SMTP_PASS must all be set.")
         raise HTTPException(
             status_code=503,
-            detail="Email delivery is not configured. Please contact the administrator.",
+            detail={
+                "message": "Email delivery is not configured. Please contact the administrator.",
+                "code": "email_not_configured",
+            },
         )
+
+
+def _delivery_failed(exc: Exception) -> HTTPException:
+    return HTTPException(status_code=503, detail={"message": str(exc), "code": "email_delivery_failed"})
 
 
 @router.post("/register", status_code=status.HTTP_201_CREATED)
@@ -199,10 +230,19 @@ def register(payload: RegisterRequest):
 
     normalized_email = payload.email.strip().lower()
     existing = db.users.find_by_email(normalized_email)
-    if existing and not _is_stale_unverified(existing):
+    if existing and existing.get("is_verified", True):
         raise HTTPException(
             status_code=409,
             detail="An account with this email already exists. Please log in.",
+        )
+    if existing and not _can_replace_signup(existing):
+        # Signed up moments ago and a code is on its way: finish that verification.
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "This email is waiting for verification. Enter the code we sent, or request a new one.",
+                "code": "email_unverified",
+            },
         )
     _require_smtp()
 
@@ -240,7 +280,7 @@ def register(payload: RegisterRequest):
     try:
         _issue_auth_code(new_user, "email_verification")
     except RuntimeError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise _delivery_failed(exc) from exc
     return {
         "message": "Account created. Check your email for the verification code.",
     }
@@ -293,7 +333,7 @@ def resend_verification(payload: ResendVerificationRequest):
         try:
             _issue_auth_code(user, "email_verification")
         except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise _delivery_failed(exc) from exc
     return {"message": "If eligible, a verification code will be sent by email."}
 
 
@@ -337,7 +377,7 @@ def request_password_reset(payload: PasswordResetRequest):
         try:
             _issue_auth_code(user, "password_reset")
         except RuntimeError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise _delivery_failed(exc) from exc
     return {"message": "If an account exists for this email, a reset code has been sent."}
 
 
